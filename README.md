@@ -1,6 +1,8 @@
 ## Overview
 
-Immich EXIF Writer is a containerized service that syncs metadata from Immich to your photo and video files. When you organize photos in Immich's UI - adding them to albums, marking favorites, adding descriptions, or updating locations - this service automatically writes those changes directly to the EXIF/IPTC/XMP metadata in your files.
+**⚠️  Beta ⚠️  **: This package is currently in in beta. Please use with caution and report bugs or feedback.
+
+Immich EXIF Writer syncs metadata from Immich to your photo and video files. When you organize photos in Immich's UI - adding them to albums, marking favorites, adding descriptions, or updating locations - this service automatically writes those changes directly to the EXIF/IPTC/XMP metadata in your files.
 
 **Why use this?**
 - **Portability**: Your metadata isn't locked in Immich's database - it travels with your files
@@ -15,33 +17,25 @@ Immich EXIF Writer is a containerized service that syncs metadata from Immich to
 - Handles removals: If you remove a photo from an album in Immich, it's removed from the file's keywords
 - Non-destructive: Only modifies metadata, never touches image/video data
 
-## Development Setup
+## Installation
 
-1. Checkout repository
-```bash
-git clone https://github.com/jmathai/immich-exif.git
-cd immich-exif
+### Docker Compose
+
+Add to your existing docker-compose.yml:
+
+```yaml
+services:
+  immich-exif:
+    image: ghcr.io/jmathai/immich-exif:latest
+    volumes:
+      - ./immich-exif/config:/app/config
+      - ./immich-exif/state:/app/state
+      - ./immich-exif/logs:/app/logs
+      - ${UPLOAD_LOCATION}:/photos
+    restart: unless-stopped
 ```
 
-2. Create and activate a virtual environment:
-```bash
-   python3 -m venv .env-immich-exif
-   source .env-immich-exif/bin/activate  # On Windows: .env-immich-exif\Scripts\activate
-```
-
-3. Install dependencies:
-```bash
-   pip install -r requirements.txt
-```
-
-4. Install ExifTool system package:
-```bash
-   # Debian/Ubuntu
-   sudo apt-get install libimage-exiftool-perl
-   
-   # macOS
-   brew install exiftool
-```
+Create your configuration file at `./immich-exif/config/config.yaml`. See `config/config.yaml.example` for configuration options.
 
 ## Project Context for Claude Code
 
