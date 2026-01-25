@@ -1,0 +1,20 @@
+version: '3.8'
+
+services:
+  immich-exif-writer:
+    build: .
+    container_name: immich-exif-writer
+    volumes:
+      # CRITICAL: Mount Immich library with write access
+      - /path/to/immich/library:/mnt/media:rw
+      # Configuration (user provides this)
+      - ./config:/app/config:ro
+      # State persistence
+      - ./state:/app/state:rw
+      # Logs
+      - ./logs:/app/logs:rw
+    environment:
+      - TZ=America/New_York
+    depends_on:
+      - immich-server
+    restart: unless-stopped
