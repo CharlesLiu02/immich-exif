@@ -1,3 +1,12 @@
+# Configuration and secrets
+config/config.yaml
+settings.local.json
+
+# Application runtime
+state/
+logs/
+*.log
+
 # Python
 __pycache__/
 *.py[cod]
@@ -39,14 +48,6 @@ venv/
 .Trashes
 ehthumbs.db
 Thumbs.db
-
-# Configuration and secrets
-config/config.yaml
-
-# Application runtime
-state/
-logs/
-*.log
 
 # Docker
 .dockerignore
