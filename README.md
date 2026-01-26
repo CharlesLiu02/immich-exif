@@ -17,6 +17,11 @@ Immich EXIF Writer syncs metadata from Immich to your photo and video files. Whe
 - Handles removals: If you remove a photo from an album in Immich, it's removed from the file's keywords
 - Non-destructive: Only modifies metadata, never touches image/video data
 
+## Prerequisites
+
+- Immich-exif is designed to work with [external libraries](https://docs.immich.app/guides/external-library/)
+- Immich-exif requires read/write access to the external library regardless of how it's mounted for Immich server
+
 ## Installation
 
 ### Docker Compose
@@ -31,9 +36,11 @@ services:
       - ./immich-exif/config:/app/config
       - ./immich-exif/state:/app/state
       - ./immich-exif/logs:/app/logs
-      - ${UPLOAD_LOCATION}:/photos
+      - /path/to/your/external/library:/photos:rw
     restart: unless-stopped
 ```
+
+**Note**: The photo library must be mounted with read-write access (`:rw`) for immich-exif to update EXIF metadata, regardless of how it's mounted in your Immich installation.
 
 Create your configuration file at `./immich-exif/config/config.yaml`. See `config/config.yaml.example` for configuration options.
 
