@@ -1,0 +1,12 @@
+{
+  "id": "regression-7-hour-offset",
+  "type": "IMAGE",
+  "originalPath": "2019/07/photo.jpg",
+  "localDateTime": "2019-07-03T21:12:24.000Z",
+  "isFavorite": false,
+  "exifInfo": {
+    "dateTimeOriginal": "2019-07-04T04:12:24+00:00",
+    "timeZone": null,
+    "description": ""
+  }
+}

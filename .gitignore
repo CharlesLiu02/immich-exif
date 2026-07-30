@@ -29,8 +29,11 @@ wheels/
 *.egg
 MANIFEST
 
-# Virtual environments
+# Virtual environments and local test caches
 venv/
+.venv/
+.pytest_cache/
+.ruff_cache/
 .env*
 
 # IDE and editors

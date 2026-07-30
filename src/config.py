@@ -1,117 +1,101 @@
-# Configuration loader with YAML support and environment variable overrides
+"""Validated YAML configuration with conservative operation defaults."""
+from __future__ import annotations
+
 import os
+from typing import Any, Dict
+
 import yaml
-from typing import Dict, Any, Optional
 
 
 class Config:
-    """Loads and validates configuration from YAML file with environment variable overrides."""
-    
     def __init__(self, config_path: str = "/app/config/config.yaml"):
         self.config_path = config_path
         self._config = self._load_config()
         self._validate_config()
-    
+
     def _load_config(self) -> Dict[str, Any]:
-        """Load configuration from YAML file."""
-        print(f"[DEBUG] Attempting to load config from: {self.config_path}")
         try:
-            with open(self.config_path, 'r') as f:
-                config = yaml.safe_load(f) or {}
-                print(f"[DEBUG] Successfully loaded config: {config}")
-        except FileNotFoundError:
-            print(f"[DEBUG] Config file not found: {self.config_path}")
-            raise FileNotFoundError(f"Configuration file not found: {self.config_path}")
-        except yaml.YAMLError as e:
-            print(f"[DEBUG] YAML error: {e}")
-            raise ValueError(f"Invalid YAML in configuration file: {e}")
-        
-        # Apply environment variable overrides
-        print(f"[DEBUG] Config before env overrides: {config}")
+            with open(self.config_path, "r", encoding="utf-8") as stream:
+                config = yaml.safe_load(stream) or {}
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"configuration file not found: {self.config_path}") from exc
+        except yaml.YAMLError as exc:
+            raise ValueError(f"invalid YAML in configuration file: {exc}") from exc
+        if not isinstance(config, dict):
+            raise ValueError("configuration root must be a mapping")
         self._apply_env_overrides(config)
-        print(f"[DEBUG] Config after env overrides: {config}")
-        
         return config
-    
-    def _apply_env_overrides(self, config: Dict[str, Any]) -> None:
-        """Apply environment variable overrides to configuration."""
-        # Immich API key override
-        if 'IMMICH_API_KEY' in os.environ:
-            if 'immich' not in config:
-                config['immich'] = {}
-            config['immich']['api_key'] = os.environ['IMMICH_API_KEY']
-        
-        # Immich URL override
-        if 'IMMICH_URL' in os.environ:
-            if 'immich' not in config:
-                config['immich'] = {}
-            config['immich']['url'] = os.environ['IMMICH_URL']
-        
-        # Media path override
-        if 'MEDIA_PATH' in os.environ:
-            if 'paths' not in config:
-                config['paths'] = {}
-            config['paths']['media_path'] = os.environ['MEDIA_PATH']
-        
-        # Sync interval override
-        if 'SYNC_INTERVAL' in os.environ:
-            if 'sync' not in config:
-                config['sync'] = {}
-            config['sync']['interval'] = int(os.environ['SYNC_INTERVAL'])
-        
-        # Log level override
-        if 'LOG_LEVEL' in os.environ:
-            if 'logging' not in config:
-                config['logging'] = {}
-            config['logging']['level'] = os.environ['LOG_LEVEL']
-    
+
+    @staticmethod
+    def _apply_env_overrides(config: Dict[str, Any]) -> None:
+        mappings = {
+            "IMMICH_API_KEY": ("immich", "api_key", str),
+            "IMMICH_URL": ("immich", "url", str),
+            "MEDIA_PATH": ("paths", "media_path", str),
+            "STATE_FILE": ("paths", "state_file", str),
+            "BACKUP_DIR": ("paths", "backup_dir", str),
+            "SYNC_INTERVAL": ("sync", "interval", int),
+            "OPERATION_MODE": ("sync", "mode", str),
+            "LOG_LEVEL": ("logging", "level", str),
+        }
+        for env, (section, key, convert) in mappings.items():
+            if env in os.environ:
+                config.setdefault(section, {})[key] = convert(os.environ[env])
+
     def _validate_config(self) -> None:
-        """Validate required configuration fields."""
-        required_fields = [
-            ('immich', 'url'),
-            ('immich', 'api_key'),
-            ('paths', 'media_path')
-        ]
-        
-        for section, field in required_fields:
-            if section not in self._config:
-                raise ValueError(f"Missing required configuration section: {section}")
-            if field not in self._config[section]:
-                raise ValueError(f"Missing required configuration field: {section}.{field}")
-            if not self._config[section][field]:
-                raise ValueError(f"Configuration field cannot be empty: {section}.{field}")
-        
-        # Validate API key is not placeholder
-        api_key = self._config['immich']['api_key']
-        if api_key.startswith('YOUR_') and api_key.endswith('_HERE'):
-            raise ValueError("API key must be set to a valid value, not placeholder")
-    
+        for section, key in (("immich", "url"), ("immich", "api_key"), ("paths", "media_path")):
+            if not self._config.get(section, {}).get(key):
+                raise ValueError(f"missing required configuration field: {section}.{key}")
+        key = str(self._config["immich"]["api_key"])
+        if key == "***" or (key.startswith("YOUR_") and key.endswith("_HERE")):
+            raise ValueError("Immich API key is still a placeholder")
+        if self.operation_mode not in {"dry-run", "baseline", "write"}:
+            raise ValueError("sync.mode must be dry-run, baseline, or write")
+        if self.sync_interval <= 0:
+            raise ValueError("sync.interval must be positive")
+        if self.operation_mode == "write" and not self.backup_dir:
+            raise ValueError("paths.backup_dir is mandatory in write mode")
+        if self.log_level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError("invalid logging.level")
+
     @property
     def immich_url(self) -> str:
-        """Get Immich API URL."""
-        return self._config['immich']['url'].rstrip('/')
-    
+        return str(self._config["immich"]["url"]).rstrip("/")
+
     @property
     def immich_api_key(self) -> str:
-        """Get Immich API key."""
-        return self._config['immich']['api_key']
-    
+        return str(self._config["immich"]["api_key"])
+
     @property
     def media_path(self) -> str:
-        """Get media path where Immich files are mounted."""
-        return self._config['paths']['media_path']
-    
+        return str(self._config["paths"]["media_path"])
+
+    @property
+    def state_file(self) -> str:
+        return str(self._config.get("paths", {}).get("state_file", "/app/state/sync_state.json"))
+
+    @property
+    def backup_dir(self) -> str | None:
+        value = self._config.get("paths", {}).get("backup_dir")
+        return str(value) if value else None
+
+    @property
+    def operation_mode(self) -> str:
+        # Safe default for all migrated upstream configurations.
+        return str(self._config.get("sync", {}).get("mode", "dry-run")).lower()
+
     @property
     def sync_interval(self) -> int:
-        """Get sync interval in seconds."""
-        return self._config.get('sync', {}).get('interval', 900)
-    
+        return int(self._config.get("sync", {}).get("interval", 900))
+
+    @property
+    def run_once(self) -> bool:
+        return bool(self._config.get("sync", {}).get("run_once", False))
+
     @property
     def log_level(self) -> str:
-        """Get logging level."""
-        return self._config.get('logging', {}).get('level', 'INFO')
-    
+        return str(self._config.get("logging", {}).get("level", "INFO")).upper()
+
     @property
     def log_file(self) -> str:
-        """Get log file path."""
-        return self._config.get('logging', {}).get('file', '/app/logs/exif-writer.log')
+        return str(self._config.get("logging", {}).get("file", "/app/logs/exif-writer.log"))

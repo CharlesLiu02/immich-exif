@@ -1,0 +1,14 @@
+[
+  {
+    "id": "album-one",
+    "albumName": "Summer",
+    "assetCount": 2,
+    "assets": []
+  },
+  {
+    "id": "album-two",
+    "albumName": "Family",
+    "assetCount": 1,
+    "assets": []
+  }
+]
