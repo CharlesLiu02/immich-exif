@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -17,6 +19,20 @@ JPEG_1X1 = base64.b64decode(
 def jpeg_file(tmp_path: Path) -> Path:
     path = tmp_path / "fixture.jpg"
     path.write_bytes(JPEG_1X1)
+    return path
+
+
+@pytest.fixture
+def staged_heic_copy(tmp_path: Path) -> Path:
+    """Copy an explicitly supplied staging HEIC; never discover or edit media."""
+    source_value = os.environ.get("IMMICH_EXIF_TEST_HEIC")
+    if not source_value:
+        pytest.skip("set IMMICH_EXIF_TEST_HEIC to an expendable staging HEIC fixture")
+    source = Path(source_value)
+    if not source.is_file() or source.suffix.lower() not in {".heic", ".heif"}:
+        pytest.fail("IMMICH_EXIF_TEST_HEIC must name an existing HEIC/HEIF file")
+    path = tmp_path / f"fixture{source.suffix.lower()}"
+    shutil.copy2(source, path)
     return path
 
 

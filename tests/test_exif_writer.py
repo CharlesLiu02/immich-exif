@@ -49,6 +49,108 @@ def test_keyword_ownership_preserves_foreign_keywords(jpeg_file, tmp_path):
     assert list((tmp_path / "backups").iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    ("extension", "namespaces"),
+    [
+        (".jpg", ("IPTC:Keywords", "XMP-dc:Subject")),
+        (".jpeg", ("IPTC:Keywords", "XMP-dc:Subject")),
+        (".tif", ("IPTC:Keywords", "XMP-dc:Subject")),
+        (".tiff", ("IPTC:Keywords", "XMP-dc:Subject")),
+        (".heic", ("XMP-dc:Subject",)),
+        (".heif", ("XMP-dc:Subject",)),
+        (".png", ("XMP-dc:Subject",)),
+        (".webp", ("XMP-dc:Subject",)),
+        (".dng", ()),
+        (".cr2", ()),
+        (".nef", ()),
+        (".arw", ()),
+        (".mp4", ()),
+        (".mov", ()),
+        (".m4v", ()),
+        (".3gp", ()),
+        (".unknown", ()),
+    ],
+)
+def test_keyword_capability_policy_is_explicit_and_conservative(extension, namespaces):
+    assert ExifWriter.keyword_namespaces_for_path(f"fixture{extension}") == namespaces
+
+
+@pytest.mark.parametrize("extension", [".heic", ".heif", ".png", ".webp"])
+def test_xmp_only_album_plan_never_writes_or_verifies_iptc(extension):
+    writer = ExifWriter("dry-run")
+    existing = {
+        "IPTC:Keywords": ["OwnedOld", "Foreign IPTC"],
+        "XMP-dc:Subject": ["OwnedOld", "Foreign XMP"],
+    }
+    args, changed, expected = writer._build_plan(
+        base_metadata(albums=["OwnedNew"]),
+        base_metadata(albums=["OwnedOld"]),
+        False,
+        existing,
+        writer.keyword_namespaces_for_path(f"fixture{extension}"),
+    )
+    assert args == [
+        "-XMP-dc:Subject-=OwnedOld",
+        "-XMP-dc:Subject+=OwnedNew",
+    ]
+    assert changed == ["albums"]
+    assert expected == {"XMP-dc:Subject": ["Foreign XMP", "OwnedNew"]}
+    assert not any("IPTC" in arg for arg in args)
+
+
+def test_heic_fixture_album_roundtrip_is_xmp_only_and_value_owned(
+    staged_heic_copy, tmp_path
+):
+    run_exiftool(
+        "-overwrite_original_in_place",
+        "-XMP-dc:Subject=Foreign",
+        "-XMP-dc:Subject=OwnedOld",
+        staged_heic_copy,
+    )
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    payload_before = writer._image_payload_digest(str(staged_heic_copy))
+    result = writer.write_metadata(
+        str(staged_heic_copy),
+        base_metadata(albums=["OwnedNew"]),
+        base_metadata(albums=["OwnedOld"]),
+    )
+    assert result.status == "written"
+    tags = writer.read_metadata(str(staged_heic_copy))
+    assert writer._tag(tags, "IPTC:Keywords") is None
+    assert sorted(writer._as_list(writer._tag(tags, "XMP-dc:Subject"))) == [
+        "Foreign",
+        "OwnedNew",
+    ]
+    assert writer._image_payload_digest(str(staged_heic_copy)) == payload_before
+    assert list((tmp_path / "backups").iterdir()) == []
+
+
+@pytest.mark.parametrize("extension", [".dng", ".cr2", ".nef", ".arw", ".mp4"])
+def test_album_change_fails_closed_without_approved_namespace(extension):
+    writer = ExifWriter("dry-run")
+    with pytest.raises(UnsupportedFormatError, match="no approved keyword namespace"):
+        writer._build_plan(
+            base_metadata(albums=["OwnedNew"]),
+            base_metadata(albums=[]),
+            extension in ExifWriter.VIDEO_EXTENSIONS,
+            {},
+            writer.keyword_namespaces_for_path(f"fixture{extension}"),
+        )
+
+
+def test_write_metadata_album_change_fails_before_backup_for_unapproved_format(
+    mp4_file, tmp_path
+):
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    with pytest.raises(UnsupportedFormatError, match="no approved keyword namespace"):
+        writer.write_metadata(
+            str(mp4_file),
+            base_metadata(albums=["OwnedNew"]),
+            base_metadata(albums=[]),
+        )
+    assert not (tmp_path / "backups").exists()
+
+
 def test_real_write_roundtrip_date_offset_fraction_and_other_fields(jpeg_file, tmp_path):
     writer = ExifWriter("write", str(tmp_path / "backups"))
     current = base_metadata(
@@ -161,6 +263,7 @@ def test_preserve_date_generates_no_date_arguments(jpeg_file):
         base_metadata(description="", date_action="set", date_time=normalize_immich_datetime("2020-01-01T00:00:00Z")),
         False,
         existing,
+        writer.keyword_namespaces_for_path(str(jpeg_file)),
     )
     assert not any("Date" in arg or "SubSec" in arg or "OffsetTime" in arg for arg in args)
 
@@ -173,6 +276,7 @@ def test_explicit_clear_date_generates_clear_arguments(jpeg_file):
         base_metadata(date_action="set", date_time=normalize_immich_datetime("2020-01-01T00:00:00Z")),
         False,
         existing,
+        writer.keyword_namespaces_for_path(str(jpeg_file)),
     )
     assert "-EXIF:DateTimeOriginal=" in args
     assert "-EXIF:OffsetTimeOriginal=" in args

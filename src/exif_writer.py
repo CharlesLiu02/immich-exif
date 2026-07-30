@@ -59,6 +59,29 @@ class ExifWriter:
         ".heif", ".dng", ".cr2", ".nef", ".arw",
     }
     VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".3gp"}
+    # Album keyword support is deliberately extension-specific. ExifTool may
+    # return success when a requested namespace is not representable in a
+    # container (for example, IPTC:IIM in HEIC), so successful exit status is
+    # not treated as a capability probe. Empty tuples are intentional and make
+    # unsupported album writes fail closed instead of guessing at a namespace.
+    KEYWORD_NAMESPACES_BY_EXTENSION = {
+        ".jpg": ("IPTC:Keywords", "XMP-dc:Subject"),
+        ".jpeg": ("IPTC:Keywords", "XMP-dc:Subject"),
+        ".tif": ("IPTC:Keywords", "XMP-dc:Subject"),
+        ".tiff": ("IPTC:Keywords", "XMP-dc:Subject"),
+        ".heic": ("XMP-dc:Subject",),
+        ".heif": ("XMP-dc:Subject",),
+        ".png": ("XMP-dc:Subject",),
+        ".webp": ("XMP-dc:Subject",),
+        ".dng": (),
+        ".cr2": (),
+        ".nef": (),
+        ".arw": (),
+        ".mp4": (),
+        ".mov": (),
+        ".m4v": (),
+        ".3gp": (),
+    }
     RESTORE_ATTEMPTS = 5
     RESTORE_RETRY_DELAY = 0.1
     WRITE_ATTEMPTS = 2
@@ -110,6 +133,11 @@ class ExifWriter:
             return True
         except UnsupportedFormatError:
             return False
+
+    @classmethod
+    def keyword_namespaces_for_path(cls, file_path: str) -> tuple[str, ...]:
+        """Return only namespaces explicitly approved for this extension."""
+        return cls.KEYWORD_NAMESPACES_BY_EXTENSION.get(Path(file_path).suffix.lower(), ())
 
     @staticmethod
     def _as_list(value: Any) -> List[str]:
@@ -183,6 +211,7 @@ class ExifWriter:
         previous_metadata: Optional[Dict[str, Any]],
         is_video: bool,
         existing: Dict[str, Any],
+        keyword_namespaces: tuple[str, ...],
     ) -> tuple[List[str], List[str], Dict[str, Any]]:
         previous = previous_metadata or {}
         args: List[str] = []
@@ -192,31 +221,37 @@ class ExifWriter:
         current_albums = sorted(set(self._as_list(metadata.get("albums"))))
         previous_albums = sorted(set(self._as_list(previous.get("albums"))))
         if current_albums != previous_albums:
+            if not keyword_namespaces:
+                raise UnsupportedFormatError(
+                    "album write refused: the file extension has no approved "
+                    "keyword namespace"
+                )
             removed = sorted(set(previous_albums) - set(current_albums))
             added = sorted(set(current_albums) - set(previous_albums))
-            existing_iptc = self._as_list(self._tag(existing, "IPTC:Keywords"))
-            existing_xmp = self._as_list(self._tag(existing, "XMP-dc:Subject", "XMP:Subject"))
+            aliases = {
+                "XMP-dc:Subject": ("XMP-dc:Subject", "XMP:Subject"),
+            }
+            existing_keywords = {
+                tag: self._as_list(self._tag(existing, *aliases.get(tag, (tag,))))
+                for tag in keyword_namespaces
+            }
             # Avoid duplicate additions while still treating each namespace
             # independently. Removal is restricted to values in our ownership
             # ledger (previous_albums), never to arbitrary pre-existing values.
             for keyword in removed:
-                if keyword in existing_iptc:
-                    args.append(f"-IPTC:Keywords-={keyword}")
-                if keyword in existing_xmp:
-                    args.append(f"-XMP-dc:Subject-={keyword}")
+                for tag in keyword_namespaces:
+                    if keyword in existing_keywords[tag]:
+                        args.append(f"-{tag}-={keyword}")
             for keyword in added:
-                if keyword not in existing_iptc:
-                    args.append(f"-IPTC:Keywords+={keyword}")
-                if keyword not in existing_xmp:
-                    args.append(f"-XMP-dc:Subject+={keyword}")
+                for tag in keyword_namespaces:
+                    if keyword not in existing_keywords[tag]:
+                        args.append(f"-{tag}+={keyword}")
             if args:
                 changed.append("albums")
-                expected["IPTC:Keywords"] = sorted(
-                    (set(existing_iptc) - set(removed)) | set(added)
-                )
-                expected["XMP-dc:Subject"] = sorted(
-                    (set(existing_xmp) - set(removed)) | set(added)
-                )
+                for tag in keyword_namespaces:
+                    expected[tag] = sorted(
+                        (set(existing_keywords[tag]) - set(removed)) | set(added)
+                    )
 
         if metadata.get("is_favorite", False) != previous.get("is_favorite", False):
             tag = "QuickTime:Rating" if is_video else "XMP:Rating"
@@ -653,7 +688,11 @@ class ExifWriter:
 
         existing = self.read_metadata(file_path)
         args, changed, expected = self._build_plan(
-            metadata, previous_metadata, kind == "video", existing
+            metadata,
+            previous_metadata,
+            kind == "video",
+            existing,
+            self.keyword_namespaces_for_path(file_path),
         )
         if not args:
             return WriteResult(True, "unchanged")
