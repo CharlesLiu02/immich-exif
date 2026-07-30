@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -49,9 +50,9 @@ class PayloadDigest:
 class ExifWriter:
     """Plan and perform narrowly-owned metadata changes.
 
-    Keyword ownership is value-based: only album values recorded in prior state
-    may be removed. Existing user/app IPTC Keywords and XMP Subject entries are
-    never cleared wholesale.
+    Album additions are represented by safe top-level values in the canonical
+    ``XMP-digiKam:TagsList`` field. Album removals never remove file tags, and
+    unrelated flat or hierarchical tag values are always preserved.
     """
 
     PHOTO_EXTENSIONS = {
@@ -59,29 +60,11 @@ class ExifWriter:
         ".heif", ".dng", ".cr2", ".nef", ".arw",
     }
     VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".3gp"}
-    # Album keyword support is deliberately extension-specific. ExifTool may
-    # return success when a requested namespace is not representable in a
-    # container (for example, IPTC:IIM in HEIC), so successful exit status is
-    # not treated as a capability probe. Empty tuples are intentional and make
-    # unsupported album writes fail closed instead of guessing at a namespace.
-    KEYWORD_NAMESPACES_BY_EXTENSION = {
-        ".jpg": ("IPTC:Keywords", "XMP-dc:Subject"),
-        ".jpeg": ("IPTC:Keywords", "XMP-dc:Subject"),
-        ".tif": ("IPTC:Keywords", "XMP-dc:Subject"),
-        ".tiff": ("IPTC:Keywords", "XMP-dc:Subject"),
-        ".heic": ("XMP-dc:Subject",),
-        ".heif": ("XMP-dc:Subject",),
-        ".png": ("XMP-dc:Subject",),
-        ".webp": ("XMP-dc:Subject",),
-        ".dng": (),
-        ".cr2": (),
-        ".nef": (),
-        ".arw": (),
-        ".mp4": (),
-        ".mov": (),
-        ".m4v": (),
-        ".3gp": (),
-    }
+    ALBUM_TAG = "XMP-digiKam:TagsList"
+    # Safe roots are deliberately ASCII. This makes the display-name transform
+    # reversible and prevents Unicode punctuation or slash-like characters from
+    # creating surprising roots in the manual tag-to-album synchronizer.
+    SAFE_ALBUM_ROOT = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
     RESTORE_ATTEMPTS = 5
     RESTORE_RETRY_DELAY = 0.1
     WRITE_ATTEMPTS = 2
@@ -96,6 +79,7 @@ class ExifWriter:
         exiftool_path: str = "exiftool",
         ffmpeg_path: str = "ffmpeg",
         ffprobe_path: str = "ffprobe",
+        write_albums: bool = True,
     ):
         if mode not in {"dry-run", "baseline", "write"}:
             raise ValueError(f"invalid operation mode: {mode}")
@@ -104,8 +88,43 @@ class ExifWriter:
         self.exiftool_path = exiftool_path
         self.ffmpeg_path = ffmpeg_path
         self.ffprobe_path = ffprobe_path
+        self.write_albums = write_albums
         if mode == "write" and not backup_dir:
             raise ValueError("write mode requires a backup directory")
+        if mode == "write":
+            self._assert_no_retained_transactions()
+
+    def _assert_no_retained_transactions(self) -> None:
+        """Block writes while any prior transaction requires operator recovery."""
+        backup_root = Path(str(self.backup_dir)).expanduser()
+        if not backup_root.exists():
+            return
+        if not backup_root.is_dir():
+            raise ExifToolError(f"backup directory is not a directory: {backup_root}")
+
+        artifacts: list[Path] = []
+
+        def walk_error(exc: OSError) -> None:
+            raise ExifToolError(
+                f"cannot inspect backup directory for retained transactions: {exc}"
+            ) from exc
+
+        for directory, _subdirectories, filenames in os.walk(
+            backup_root, onerror=walk_error, followlinks=False
+        ):
+            artifacts.extend(
+                Path(directory) / name
+                for name in filenames
+                if name.endswith((".bak", ".bak.json"))
+            )
+        if artifacts:
+            preview = ", ".join(str(path) for path in sorted(artifacts)[:3])
+            remainder = len(artifacts) - 3
+            suffix = f" (+{remainder} more)" if remainder > 0 else ""
+            raise ExifToolError(
+                "retained transaction artifact blocks write mode until operator "
+                f"recovery: {preview}{suffix}"
+            )
 
     def classify_file(self, file_path: str) -> str:
         path = Path(file_path)
@@ -134,10 +153,43 @@ class ExifWriter:
         except UnsupportedFormatError:
             return False
 
+    @staticmethod
+    def root_to_album_name(root: str) -> str:
+        """Equivalent to photo-helper's root display-name conversion."""
+        return (
+            " ".join(word.capitalize() for word in root.split("_"))
+            if "_" in root and " " not in root
+            else root
+        )
+
     @classmethod
-    def keyword_namespaces_for_path(cls, file_path: str) -> tuple[str, ...]:
-        """Return only namespaces explicitly approved for this extension."""
-        return cls.KEYWORD_NAMESPACES_BY_EXTENSION.get(Path(file_path).suffix.lower(), ())
+    def album_name_to_root(cls, album_name: str) -> str:
+        """Map an Immich display name to one safe, reversible tag root.
+
+        NFKC/casefold and whitespace-to-underscore provide deterministic input
+        normalization. A root is accepted only when photo-helper's inverse
+        display mapping reproduces the normalized album name case-insensitively.
+        This rejects punctuation, hierarchy separators, repeated/edge spacing,
+        non-ASCII roots, and already-snake-cased multiword display names whose
+        meaning would be ambiguous after title conversion.
+        """
+        if not isinstance(album_name, str):
+            raise ValueError("album name must be a string")
+        normalized = unicodedata.normalize("NFKC", album_name.strip()).casefold()
+        root = re.sub(r"\s", "_", normalized)
+        if not normalized or not cls.SAFE_ALBUM_ROOT.fullmatch(root):
+            raise ValueError(
+                f"unsafe album name cannot map to a reversible tag root: {album_name!r}"
+            )
+        round_trip = unicodedata.normalize(
+            "NFKC", cls.root_to_album_name(root).strip()
+        ).casefold()
+        if round_trip != normalized:
+            raise ValueError(
+                f"ambiguous album name does not round-trip through tag root {root!r}: "
+                f"{album_name!r}"
+            )
+        return root
 
     @staticmethod
     def _as_list(value: Any) -> List[str]:
@@ -152,7 +204,7 @@ class ExifWriter:
         self.classify_file(file_path)
         command = [
             self.exiftool_path, "-j", "-G1", "-n", "-api", "QuickTimeUTC=1",
-            "-IPTC:Keywords", "-XMP-dc:Subject", "-XMP:Rating", "-QuickTime:Rating",
+            f"-{self.ALBUM_TAG}", "-XMP:Rating", "-QuickTime:Rating",
             "-EXIF:ImageDescription", "-XMP-dc:Description", "-QuickTime:Description",
             "-ItemList:Description",
             "-EXIF:GPSLatitude", "-EXIF:GPSLongitude", "-EXIF:GPSLatitudeRef", "-EXIF:GPSLongitudeRef",
@@ -211,47 +263,54 @@ class ExifWriter:
         previous_metadata: Optional[Dict[str, Any]],
         is_video: bool,
         existing: Dict[str, Any],
-        keyword_namespaces: tuple[str, ...],
     ) -> tuple[List[str], List[str], Dict[str, Any]]:
         previous = previous_metadata or {}
         args: List[str] = []
         changed: List[str] = []
         expected: Dict[str, Any] = {}
 
-        current_albums = sorted(set(self._as_list(metadata.get("albums"))))
-        previous_albums = sorted(set(self._as_list(previous.get("albums"))))
+        current_albums = sorted(set(self._as_list(metadata.get("albums"))), key=str.casefold)
+        previous_albums = sorted(set(self._as_list(previous.get("albums"))), key=str.casefold)
         if current_albums != previous_albums:
-            if not keyword_namespaces:
-                raise UnsupportedFormatError(
-                    "album write refused: the file extension has no approved "
-                    "keyword namespace"
+            removed = sorted(set(previous_albums) - set(current_albums), key=str.casefold)
+            added = sorted(set(current_albums) - set(previous_albums), key=str.casefold)
+            for album in removed:
+                logger.warning(
+                    "Album removed from Immich membership but file tags are additions-only; "
+                    "preserving album=%r and descendants because tag-derived membership may "
+                    "re-add the album",
+                    album,
                 )
-            removed = sorted(set(previous_albums) - set(current_albums))
-            added = sorted(set(current_albums) - set(previous_albums))
-            aliases = {
-                "XMP-dc:Subject": ("XMP-dc:Subject", "XMP:Subject"),
-            }
-            existing_keywords = {
-                tag: self._as_list(self._tag(existing, *aliases.get(tag, (tag,))))
-                for tag in keyword_namespaces
-            }
-            # Avoid duplicate additions while still treating each namespace
-            # independently. Removal is restricted to values in our ownership
-            # ledger (previous_albums), never to arbitrary pre-existing values.
-            for keyword in removed:
-                for tag in keyword_namespaces:
-                    if keyword in existing_keywords[tag]:
-                        args.append(f"-{tag}-={keyword}")
-            for keyword in added:
-                for tag in keyword_namespaces:
-                    if keyword not in existing_keywords[tag]:
-                        args.append(f"-{tag}+={keyword}")
-            if args:
-                changed.append("albums")
-                for tag in keyword_namespaces:
-                    expected[tag] = sorted(
-                        (set(existing_keywords[tag]) - set(removed)) | set(added)
+            if self.write_albums:
+                # Validate every addition before any backup can be created. A
+                # rename is removal+addition, so only its new name needs a root.
+                album_roots = {
+                    album: self.album_name_to_root(album) for album in added
+                }
+                if len(set(album_roots.values())) != len(album_roots):
+                    raise ValueError(
+                        "ambiguous album additions map to the same tag root: "
+                        f"{album_roots!r}"
                     )
+                existing_tags = self._as_list(self._tag(existing, self.ALBUM_TAG))
+                missing_roots = [
+                    root
+                    for root in album_roots.values()
+                    if not any(tag == root or tag.startswith(f"{root}/") for tag in existing_tags)
+                ]
+                for root in missing_roots:
+                    args.append(f"-{self.ALBUM_TAG}+={root}")
+            else:
+                missing_roots = []
+                if added:
+                    logger.info(
+                        "Album writeback disabled; advancing state without TagsList update "
+                        "for additions=%r",
+                        added,
+                    )
+            if missing_roots:
+                changed.append("albums")
+                expected[self.ALBUM_TAG] = [*existing_tags, *missing_roots]
 
         if metadata.get("is_favorite", False) != previous.get("is_favorite", False):
             tag = "QuickTime:Rating" if is_video else "XMP:Rating"
@@ -582,14 +641,14 @@ class ExifWriter:
         ) from last_error
 
     def _cleanup_transaction(self, backup_path: str, manifest_path: str) -> None:
-        """Remove successful transaction artifacts, preserving the pair on failure."""
+        """Remove completed transaction artifacts, preserving the pair on failure."""
         backup = Path(backup_path)
         manifest = Path(manifest_path)
         manifest_payload = manifest.read_bytes()
         try:
             manifest.unlink()
         except OSError as exc:
-            raise ExifToolError(f"successful-write manifest cleanup failed: {exc}") from exc
+            raise ExifToolError(f"transaction manifest cleanup failed: {exc}") from exc
         try:
             backup.unlink()
         except OSError as exc:
@@ -600,7 +659,7 @@ class ExifWriter:
                 stream.flush()
                 os.fsync(stream.fileno())
             self._fsync_directory(backup.parent)
-            raise ExifToolError(f"successful-write backup cleanup failed: {exc}") from exc
+            raise ExifToolError(f"transaction backup cleanup failed: {exc}") from exc
         self._fsync_directory(backup.parent)
 
     @staticmethod
@@ -628,7 +687,6 @@ class ExifWriter:
     def _verify(self, file_path: str, expected: Dict[str, Any]) -> None:
         actual = self.read_metadata(file_path)
         aliases = {
-            "XMP-dc:Subject": ("XMP-dc:Subject", "XMP:Subject"),
             "XMP-dc:Description": ("XMP-dc:Description", "XMP:Description"),
         }
         failures = []
@@ -663,7 +721,6 @@ class ExifWriter:
         expected: Dict[str, Any],
     ) -> None:
         aliases = {
-            "XMP-dc:Subject": ("XMP-dc:Subject", "XMP:Subject"),
             "XMP-dc:Description": ("XMP-dc:Description", "XMP:Description"),
         }
         for tag, intended in expected.items():
@@ -682,6 +739,10 @@ class ExifWriter:
         metadata: Dict[str, Any],
         previous_metadata: Optional[Dict[str, Any]] = None,
     ) -> WriteResult:
+        if self.mode == "write":
+            # Re-check before every transaction so one unrecoverable rollback
+            # halts later assets in the same process as well as future restarts.
+            self._assert_no_retained_transactions()
         kind = self.classify_file(file_path)
         if self.mode == "baseline":
             return WriteResult(True, "baseline", message="read-only baseline; no ExifTool write")
@@ -692,7 +753,6 @@ class ExifWriter:
             previous_metadata,
             kind == "video",
             existing,
-            self.keyword_namespaces_for_path(file_path),
         )
         if not args:
             return WriteResult(True, "unchanged")
@@ -759,17 +819,30 @@ class ExifWriter:
                     f"before={payload_before} after={payload_after}"
                 )
         except Exception as exc:
-            # Any failed transaction retains backup+manifest for independent recovery.
+            rollback_completed = False
             if write_attempted:
                 try:
                     self._restore_backup(backup, file_path)
-                    logger.exception("Write failed; restored %s from %s", file_path, backup)
+                    rollback_completed = True
+                    logger.warning(
+                        "Write failed; restored and hash-verified %s from %s",
+                        file_path,
+                        backup,
+                    )
                 except Exception as rollback_exc:
                     logger.exception("Write and automatic rollback both failed")
                     raise ExifToolError(
                         f"{exc}; automatic rollback failed: {rollback_exc}; "
                         f"backup retained at {backup}"
                     ) from exc
+            try:
+                self._cleanup_transaction(backup, manifest)
+            except Exception as cleanup_exc:
+                phase = "verified rollback" if rollback_completed else "pre-write failure"
+                raise ExifToolError(
+                    f"{exc}; transaction cleanup failed after {phase}: {cleanup_exc}; "
+                    f"recovery artifacts retained at {backup}"
+                ) from exc
             raise
         self._cleanup_transaction(backup, manifest)
         return WriteResult(True, "written", changed_fields=changed)

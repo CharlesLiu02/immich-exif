@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-# Small generated/copied test JPEG. All tests copy this into pytest temp dirs;
+# Small copied test media. All tests copy these into pytest temp dirs;
 # no test accepts or discovers a live-library path.
 JPEG_1X1 = base64.b64decode(
     "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABBQJ//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAwEBPwF//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPwF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAGPwJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPyF//9oADAMBAAIAAwAAABD/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEDAQE/EH//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAECAQE/EH//xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAE/EH//2Q=="
@@ -18,17 +18,20 @@ JPEG_1X1 = base64.b64decode(
 @pytest.fixture
 def jpeg_file(tmp_path: Path) -> Path:
     path = tmp_path / "fixture.jpg"
-    path.write_bytes(JPEG_1X1)
+    fixture = Path(__file__).parent / "fixtures" / "photo.jpg"
+    path.write_bytes(fixture.read_bytes() if fixture.is_file() else JPEG_1X1)
     return path
 
 
 @pytest.fixture
 def staged_heic_copy(tmp_path: Path) -> Path:
-    """Copy an explicitly supplied staging HEIC; never discover or edit media."""
+    """Copy a test-only HEIC fixture; never discover or edit production media."""
     source_value = os.environ.get("IMMICH_EXIF_TEST_HEIC")
-    if not source_value:
-        pytest.skip("set IMMICH_EXIF_TEST_HEIC to an expendable staging HEIC fixture")
-    source = Path(source_value)
+    source = (
+        Path(source_value)
+        if source_value
+        else Path(__file__).parent / "fixtures" / "photo.heic"
+    )
     if not source.is_file() or source.suffix.lower() not in {".heic", ".heif"}:
         pytest.fail("IMMICH_EXIF_TEST_HEIC must name an existing HEIC/HEIF file")
     path = tmp_path / f"fixture{source.suffix.lower()}"

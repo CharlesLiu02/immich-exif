@@ -1,16 +1,33 @@
 # Test results
 
-Validated in the isolated worktree on 2026-07-30 UTC. No live photo library, Immich API, homelab repository, deployment, or running service was used.
+Validated in the isolated worktree on 2026-07-30 UTC. No production photo library, Immich API, homelab repository, deployment, or running service was used.
 
 ## Automated tests
 
 ```text
+$ IMMICH_EXIF_TEST_HEIC=tests/fixtures/photo.heic .venv/bin/pytest -q
+........................................................................ [ 75%]
+.......................                                                  [100%]
+95 passed in 7.25s
+
 $ .venv/bin/pytest -q
-............................................................             [100%]
-60 passed in 4.06s
+........................................................................ [ 75%]
+.......................                                                  [100%]
+95 passed in 6.96s
 ```
 
-Fixtures are generated/copied only into pytest temporary directories: a 1×1 JPEG and a one-second encoded MP4 with video+audio. Coverage includes transactional backup+manifest creation, successful cleanup and directory fsync, new write-mode asset seeding without ExifTool or media changes, retained normal writes for existing state-owned assets, cycle-level staged-state rollback, CIFS-safe direct restore for existing and missing destinations, transient restore retry, verified rollback failure retention, safe retry after an ExifTool rename-style transient error, write/readback failure retention, payload-mismatch rollback, fail-closed unavailable verification, ExifTool `ImageDataHash`, FFmpeg stream-hash preservation, exact dry-run/write field diffs, automatic MP4 metadata writes, QuickTime UTC readback, and an uncapped 1,001-asset cycle.
+The test suite copies a real 1×1 JPEG fixture and a real 100×74 HEIC fixture into pytest temporary directories before every metadata write. It also generates a one-second MP4 with encoded video+audio. Coverage includes:
+
+- deterministic trim/NFKC/casefold/whitespace-to-underscore album-root mapping and fail-closed reversible-name validation;
+- canonical `XMP-digiKam:TagsList` read/write/readback for JPEG and HEIC;
+- preservation of foreign flat tags, descendants, `IPTC:Keywords`, and `XMP-dc:Subject`;
+- exact-root and descendant-only album additions producing no backup, ExifTool write, byte change, or media timestamp change;
+- new-asset seed followed by matching album assignment committing state without a media transaction;
+- missing-root addition, additions-only removal, rename-as-addition, and mixed album/non-album plans;
+- `sync.write_albums` default and strict YAML/environment overrides;
+- date, GPS, description, rating, image-payload, video stream-hash, and QuickTime UTC behavior;
+- transaction backup+manifest creation, cleanup after success and hash-verified rollback, repeated cycles leaving the backup directory empty, and retained-pair blocking after unrecoverable rollback/cleanup failure;
+- read-only baseline, cycle-level staged-state rollback, path/symlink checks, Immich album response validation, and uncapped 1,001-asset processing.
 
 ## Static/syntax gates
 
@@ -28,15 +45,15 @@ $ git diff --check
 ## Container build gate
 
 ```text
-$ docker build -t immich-exif-hardened:cifs-fix-test .
+$ docker build -t immich-exif-hardened:tagslist-test .
 # success
-# image sha256:9d462d4d6e4d9105e5bcc05a92f6706b7dd5961e03d46d7be9cd936af7806e9a
+# image sha256:6b31b0f9a8a2927ce315f3359fdabbd4ea7aad23cc59dd210d0e54d00a9d33bd
 
-$ docker run --rm --entrypoint sh immich-exif-hardened:cifs-fix-test \
+$ docker run --rm --entrypoint sh immich-exif-hardened:tagslist-test \
     -c 'exiftool -ver && ffmpeg -version | head -1 && ffprobe -version | head -1 && python -m compileall -q /app/src'
 13.25
 ffmpeg version 7.1.5-0+deb13u1 ...
 ffprobe version 7.1.5-0+deb13u1 ...
 ```
 
-The image was built and inspected locally only; the service was not started, pushed, or deployed.
+The image was built and inspected locally only; the service was not started, pushed, deployed, or pointed at production media.

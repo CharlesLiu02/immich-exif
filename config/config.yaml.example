@@ -9,7 +9,8 @@ paths:
   state_file: "/app/state/sync_state.json"
   # Mandatory for sync.mode=write. Keep outside the media library when possible.
   # This holds a full-file backup + manifest during each transaction. Successful
-  # writes delete both; any write/readback/payload failure retains both.
+  # writes and hash-verified rollbacks delete both; rollback/cleanup failures retain both.
+  # Any retained *.bak or *.bak.json blocks write mode until operator recovery.
   backup_dir: "/app/backups"
 
 sync:
@@ -19,6 +20,9 @@ sync:
   #   write    real writes; requires a completed baseline and backup_dir
   mode: "dry-run"
   interval: 900
+  # Write missing album roots to XMP-digiKam:TagsList. Album removals never
+  # remove tags. Environment override: WRITE_ALBUMS=true|false.
+  write_albums: true
   # There is no max-assets setting/cap; complete API pagination is processed.
   # Useful for staged baseline/preview runs and CI.
   run_once: false

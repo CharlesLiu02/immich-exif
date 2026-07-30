@@ -44,7 +44,11 @@ def main():
         logger.info("DRY RUN: media and sync state are not advanced")
 
     client = ImmichApiClient(config.immich_url, config.immich_api_key)
-    writer = ExifWriter(config.operation_mode, config.backup_dir)
+    writer = ExifWriter(
+        config.operation_mode,
+        config.backup_dir,
+        write_albums=config.write_albums,
+    )
     state = StateManager(config.state_file)
     if config.operation_mode == "write" and not state.is_baseline_complete():
         raise RuntimeError(

@@ -7,6 +7,21 @@ from typing import Any, Dict
 import yaml
 
 
+def _environment_bool(value: str) -> bool:
+    normalized = value.strip().casefold()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"invalid boolean environment value: {value!r}")
+
+
+def _configured_bool(value: Any, field: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"{field} must be a boolean")
+
+
 class Config:
     def __init__(self, config_path: str = "/app/config/config.yaml"):
         self.config_path = config_path
@@ -35,6 +50,7 @@ class Config:
             "STATE_FILE": ("paths", "state_file", str),
             "BACKUP_DIR": ("paths", "backup_dir", str),
             "SYNC_INTERVAL": ("sync", "interval", int),
+            "WRITE_ALBUMS": ("sync", "write_albums", _environment_bool),
             "OPERATION_MODE": ("sync", "mode", str),
             "LOG_LEVEL": ("logging", "level", str),
         }
@@ -53,6 +69,9 @@ class Config:
             raise ValueError("sync.mode must be dry-run, baseline, or write")
         if self.sync_interval <= 0:
             raise ValueError("sync.interval must be positive")
+        # Access the property during validation so quoted YAML strings cannot
+        # silently become truthy and enable album writeback.
+        _ = self.write_albums
         if self.operation_mode == "write" and not self.backup_dir:
             raise ValueError("paths.backup_dir is mandatory in write mode")
         if self.log_level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
@@ -91,6 +110,15 @@ class Config:
     @property
     def run_once(self) -> bool:
         return bool(self._config.get("sync", {}).get("run_once", False))
+
+    @property
+    def write_albums(self) -> bool:
+        # Album membership is portable metadata by default. Operators can still
+        # disable album writeback without disabling other owned fields.
+        return _configured_bool(
+            self._config.get("sync", {}).get("write_albums", True),
+            "sync.write_albums",
+        )
 
     @property
     def log_level(self) -> str:

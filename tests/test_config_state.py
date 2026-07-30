@@ -22,7 +22,33 @@ def config_file(tmp_path, mode=None, backup=True):
 
 
 def test_config_defaults_to_dry_run(tmp_path):
-    assert Config(str(config_file(tmp_path))).operation_mode == "dry-run"
+    config = Config(str(config_file(tmp_path)))
+    assert config.operation_mode == "dry-run"
+    assert config.write_albums is True
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("true", True), ("YES", True), ("1", True), ("false", False), ("off", False), ("0", False)],
+)
+def test_write_albums_environment_override(tmp_path, monkeypatch, value, expected):
+    monkeypatch.setenv("WRITE_ALBUMS", value)
+    assert Config(str(config_file(tmp_path))).write_albums is expected
+
+
+def test_invalid_write_albums_environment_override_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv("WRITE_ALBUMS", "sometimes")
+    with pytest.raises(ValueError, match="invalid boolean"):
+        Config(str(config_file(tmp_path)))
+
+
+def test_write_albums_yaml_must_be_boolean(tmp_path):
+    path = config_file(tmp_path)
+    content = yaml.safe_load(path.read_text())
+    content["sync"]["write_albums"] = "false"
+    path.write_text(yaml.safe_dump(content))
+    with pytest.raises(ValueError, match="sync.write_albums must be a boolean"):
+        Config(str(path))
 
 
 def test_write_requires_backup_dir(tmp_path):

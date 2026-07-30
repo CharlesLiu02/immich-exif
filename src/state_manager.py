@@ -121,8 +121,8 @@ class StateManager:
         return value.copy() if value is not None else None
 
     def set_asset_metadata(self, asset_id: str, metadata: Dict[str, Any]) -> None:
-        # This snapshot is also the ownership ledger. In particular, albums here
-        # are the only keyword values a future run may remove.
+        # This snapshot is the prior Immich state used for field deltas. Album
+        # removals advance the snapshot but deliberately never delete file tags.
         self._state["asset_metadata"][asset_id] = metadata.copy()
 
     def remove_asset_metadata(self, asset_id: str) -> None:

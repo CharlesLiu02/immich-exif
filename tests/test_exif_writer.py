@@ -32,123 +32,267 @@ def test_dry_run_is_default_and_does_not_modify(jpeg_file):
     assert run_exiftool("-s3", "-ImageDescription", jpeg_file).stdout.strip() == ""
 
 
-def test_keyword_ownership_preserves_foreign_keywords(jpeg_file, tmp_path):
+def test_album_name_to_root_is_safe_deterministic_and_reversible():
+    assert ExifWriter.album_name_to_root("  Summer Trip  ") == "summer_trip"
+    assert ExifWriter.album_name_to_root("ＦＯＯ") == "foo"
+    assert ExifWriter.album_name_to_root("STRASSE") == "strasse"
+    assert ExifWriter.album_name_to_root("Family") == "family"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "summer_trip",
+        "Summer  Trip",
+        "Summer-Trip",
+        "Trips/Japan",
+        "Café",
+        "family!",
+        "_family",
+        "family_",
+        "",
+    ],
+)
+def test_album_name_to_root_rejects_ambiguous_or_unsafe_names(name):
+    with pytest.raises(ValueError, match="unsafe|ambiguous"):
+        ExifWriter.album_name_to_root(name)
+
+
+def test_manual_album_addition_appends_root_only_and_preserves_tagslist_and_keywords(
+    jpeg_file, tmp_path
+):
     run_exiftool(
-        "-overwrite_original", "-IPTC:Keywords=Personal", "-XMP-dc:Subject=Personal",
-        "-IPTC:Keywords=OwnedOld", "-XMP-dc:Subject=OwnedOld", jpeg_file,
+        "-overwrite_original_in_place",
+        "-XMP-digiKam:TagsList=foreign",
+        "-XMP-digiKam:TagsList=travel/japan",
+        "-IPTC:Keywords=Legacy IPTC",
+        "-XMP-dc:Subject=Legacy Subject",
+        jpeg_file,
     )
     writer = ExifWriter("write", str(tmp_path / "backups"))
-    previous = base_metadata(albums=["OwnedOld"])
-    current = base_metadata(albums=["OwnedNew"])
-    result = writer.write_metadata(str(jpeg_file), current, previous)
+    result = writer.write_metadata(
+        str(jpeg_file),
+        base_metadata(albums=["Summer Trip"]),
+        base_metadata(albums=[]),
+    )
     assert result.status == "written"
+    assert result.changed_fields == ["albums"]
     tags = writer.read_metadata(str(jpeg_file))
-    assert sorted(writer._as_list(tags["IPTC:Keywords"])) == ["OwnedNew", "Personal"]
-    assert sorted(writer._as_list(tags["XMP-dc:Subject"])) == ["OwnedNew", "Personal"]
-    assert result.backup_path is None
+    assert writer._as_list(writer._tag(tags, writer.ALBUM_TAG)) == [
+        "foreign",
+        "travel/japan",
+        "summer_trip",
+    ]
+    legacy = run_exiftool("-j", "-G1", "-IPTC:Keywords", "-XMP-dc:Subject", jpeg_file).stdout
+    assert "Legacy IPTC" in legacy
+    assert "Legacy Subject" in legacy
     assert list((tmp_path / "backups").iterdir()) == []
 
 
 @pytest.mark.parametrize(
-    ("extension", "namespaces"),
-    [
-        (".jpg", ("IPTC:Keywords", "XMP-dc:Subject")),
-        (".jpeg", ("IPTC:Keywords", "XMP-dc:Subject")),
-        (".tif", ("IPTC:Keywords", "XMP-dc:Subject")),
-        (".tiff", ("IPTC:Keywords", "XMP-dc:Subject")),
-        (".heic", ("XMP-dc:Subject",)),
-        (".heif", ("XMP-dc:Subject",)),
-        (".png", ("XMP-dc:Subject",)),
-        (".webp", ("XMP-dc:Subject",)),
-        (".dng", ()),
-        (".cr2", ()),
-        (".nef", ()),
-        (".arw", ()),
-        (".mp4", ()),
-        (".mov", ()),
-        (".m4v", ()),
-        (".3gp", ()),
-        (".unknown", ()),
-    ],
+    ("existing_tag", "album"),
+    [("summer_trip", "Summer Trip"), ("summer_trip/city", "Summer Trip")],
 )
-def test_keyword_capability_policy_is_explicit_and_conservative(extension, namespaces):
-    assert ExifWriter.keyword_namespaces_for_path(f"fixture{extension}") == namespaces
+def test_album_addition_with_existing_exact_or_descendant_needs_no_media_write(
+    jpeg_file, tmp_path, monkeypatch, existing_tag, album
+):
+    run_exiftool(
+        "-overwrite_original_in_place",
+        f"-XMP-digiKam:TagsList={existing_tag}",
+        jpeg_file,
+    )
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    before = jpeg_file.read_bytes()
+    before_stat = jpeg_file.stat()
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("no backup or write is needed")
+
+    monkeypatch.setattr(writer, "_create_backup", forbidden)
+    result = writer.write_metadata(
+        str(jpeg_file),
+        base_metadata(albums=[album]),
+        base_metadata(albums=[]),
+    )
+    assert result.status == "unchanged"
+    assert result.changed_fields == []
+    assert jpeg_file.read_bytes() == before
+    after_stat = jpeg_file.stat()
+    assert (after_stat.st_mtime_ns, after_stat.st_size) == (
+        before_stat.st_mtime_ns,
+        before_stat.st_size,
+    )
+    assert not (tmp_path / "backups").exists()
 
 
-@pytest.mark.parametrize("extension", [".heic", ".heif", ".png", ".webp"])
-def test_xmp_only_album_plan_never_writes_or_verifies_iptc(extension):
+def test_album_removal_is_additions_only_and_needs_no_media_write(
+    jpeg_file, tmp_path, monkeypatch, caplog
+):
+    run_exiftool(
+        "-overwrite_original_in_place",
+        "-XMP-digiKam:TagsList=summer_trip",
+        "-XMP-digiKam:TagsList=summer_trip/city",
+        "-XMP-digiKam:TagsList=foreign",
+        jpeg_file,
+    )
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    before = jpeg_file.read_bytes()
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("album removal must not create a transaction")
+
+    monkeypatch.setattr(writer, "_create_backup", forbidden)
+    with caplog.at_level("WARNING"):
+        result = writer.write_metadata(
+            str(jpeg_file),
+            base_metadata(albums=[]),
+            base_metadata(albums=["Summer Trip"]),
+        )
+    assert result.status == "unchanged"
+    assert jpeg_file.read_bytes() == before
+    tags = writer.read_metadata(str(jpeg_file))
+    assert writer._as_list(writer._tag(tags, writer.ALBUM_TAG)) == [
+        "summer_trip",
+        "summer_trip/city",
+        "foreign",
+    ]
+    assert any("tag-derived membership may re-add" in message for message in caplog.messages)
+    assert not (tmp_path / "backups").exists()
+
+
+def test_album_rename_adds_new_root_and_preserves_old_tags(jpeg_file, tmp_path):
+    run_exiftool(
+        "-overwrite_original_in_place",
+        "-XMP-digiKam:TagsList=old_name",
+        "-XMP-digiKam:TagsList=old_name/detail",
+        jpeg_file,
+    )
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    result = writer.write_metadata(
+        str(jpeg_file),
+        base_metadata(albums=["New Name"]),
+        base_metadata(albums=["Old Name"]),
+    )
+    assert result.status == "written"
+    tags = writer.read_metadata(str(jpeg_file))
+    assert writer._as_list(writer._tag(tags, writer.ALBUM_TAG)) == [
+        "old_name",
+        "old_name/detail",
+        "new_name",
+    ]
+
+
+def test_mixed_album_and_description_change_writes_only_missing_root_and_description():
     writer = ExifWriter("dry-run")
-    existing = {
-        "IPTC:Keywords": ["OwnedOld", "Foreign IPTC"],
-        "XMP-dc:Subject": ["OwnedOld", "Foreign XMP"],
-    }
+    existing = {writer.ALBUM_TAG: ["foreign", "existing/root"]}
     args, changed, expected = writer._build_plan(
-        base_metadata(albums=["OwnedNew"]),
-        base_metadata(albums=["OwnedOld"]),
+        base_metadata(albums=["Existing", "New Album"], description="new"),
+        base_metadata(albums=["Existing"], description="old"),
         False,
         existing,
-        writer.keyword_namespaces_for_path(f"fixture{extension}"),
     )
     assert args == [
-        "-XMP-dc:Subject-=OwnedOld",
-        "-XMP-dc:Subject+=OwnedNew",
+        "-XMP-digiKam:TagsList+=new_album",
+        "-EXIF:ImageDescription=new",
+        "-XMP-dc:Description=new",
     ]
-    assert changed == ["albums"]
-    assert expected == {"XMP-dc:Subject": ["Foreign XMP", "OwnedNew"]}
-    assert not any("IPTC" in arg for arg in args)
+    assert changed == ["albums", "description"]
+    assert expected[writer.ALBUM_TAG] == ["foreign", "existing/root", "new_album"]
 
 
-def test_heic_fixture_album_roundtrip_is_xmp_only_and_value_owned(
+def test_unsafe_album_addition_fails_before_backup(jpeg_file, tmp_path, monkeypatch):
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("unsafe name reached backup creation")
+
+    monkeypatch.setattr(writer, "_create_backup", forbidden)
+    with pytest.raises(ValueError, match="unsafe|ambiguous"):
+        writer.write_metadata(
+            str(jpeg_file),
+            base_metadata(albums=["Trips/Japan"]),
+            base_metadata(albums=[]),
+        )
+    assert not (tmp_path / "backups").exists()
+
+
+def test_album_additions_colliding_on_one_root_fail_before_backup(
+    jpeg_file, tmp_path, monkeypatch
+):
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("ambiguous names reached backup creation")
+
+    monkeypatch.setattr(writer, "_create_backup", forbidden)
+    with pytest.raises(ValueError, match="same tag root"):
+        writer.write_metadata(
+            str(jpeg_file),
+            base_metadata(albums=["Family", "FAMILY"]),
+            base_metadata(albums=[]),
+        )
+    assert not (tmp_path / "backups").exists()
+
+
+def test_write_albums_false_advances_without_tagslist_plan(jpeg_file):
+    writer = ExifWriter("dry-run", write_albums=False)
+    existing = writer.read_metadata(str(jpeg_file))
+    args, changed, expected = writer._build_plan(
+        base_metadata(albums=["Summer Trip"]),
+        base_metadata(albums=[]),
+        False,
+        existing,
+    )
+    assert args == []
+    assert changed == []
+    assert expected == {}
+
+
+def test_write_albums_false_does_not_validate_unwritten_album_names(jpeg_file):
+    writer = ExifWriter("dry-run", write_albums=False)
+    existing = writer.read_metadata(str(jpeg_file))
+    args, changed, expected = writer._build_plan(
+        base_metadata(albums=["Trips/Japan"]),
+        base_metadata(albums=[]),
+        False,
+        existing,
+    )
+    assert args == []
+    assert changed == []
+    assert expected == {}
+
+
+def test_heic_fixture_album_roundtrip_uses_only_digikam_tagslist(
     staged_heic_copy, tmp_path
 ):
     run_exiftool(
         "-overwrite_original_in_place",
-        "-XMP-dc:Subject=Foreign",
-        "-XMP-dc:Subject=OwnedOld",
+        "-XMP-digiKam:TagsList=foreign",
+        "-XMP-digiKam:TagsList=foreign/child",
+        "-IPTC:Keywords=Legacy IPTC",
+        "-XMP-dc:Subject=Legacy Subject",
         staged_heic_copy,
     )
     writer = ExifWriter("write", str(tmp_path / "backups"))
     payload_before = writer._image_payload_digest(str(staged_heic_copy))
     result = writer.write_metadata(
         str(staged_heic_copy),
-        base_metadata(albums=["OwnedNew"]),
-        base_metadata(albums=["OwnedOld"]),
+        base_metadata(albums=["Summer Trip"]),
+        base_metadata(albums=[]),
     )
     assert result.status == "written"
     tags = writer.read_metadata(str(staged_heic_copy))
-    assert writer._tag(tags, "IPTC:Keywords") is None
-    assert sorted(writer._as_list(writer._tag(tags, "XMP-dc:Subject"))) == [
-        "Foreign",
-        "OwnedNew",
+    assert writer._as_list(writer._tag(tags, writer.ALBUM_TAG)) == [
+        "foreign",
+        "foreign/child",
+        "summer_trip",
     ]
+    legacy = run_exiftool(
+        "-j", "-G1", "-IPTC:Keywords", "-XMP-dc:Subject", staged_heic_copy
+    ).stdout
+    assert "Legacy Subject" in legacy
     assert writer._image_payload_digest(str(staged_heic_copy)) == payload_before
     assert list((tmp_path / "backups").iterdir()) == []
-
-
-@pytest.mark.parametrize("extension", [".dng", ".cr2", ".nef", ".arw", ".mp4"])
-def test_album_change_fails_closed_without_approved_namespace(extension):
-    writer = ExifWriter("dry-run")
-    with pytest.raises(UnsupportedFormatError, match="no approved keyword namespace"):
-        writer._build_plan(
-            base_metadata(albums=["OwnedNew"]),
-            base_metadata(albums=[]),
-            extension in ExifWriter.VIDEO_EXTENSIONS,
-            {},
-            writer.keyword_namespaces_for_path(f"fixture{extension}"),
-        )
-
-
-def test_write_metadata_album_change_fails_before_backup_for_unapproved_format(
-    mp4_file, tmp_path
-):
-    writer = ExifWriter("write", str(tmp_path / "backups"))
-    with pytest.raises(UnsupportedFormatError, match="no approved keyword namespace"):
-        writer.write_metadata(
-            str(mp4_file),
-            base_metadata(albums=["OwnedNew"]),
-            base_metadata(albums=[]),
-        )
-    assert not (tmp_path / "backups").exists()
 
 
 def test_real_write_roundtrip_date_offset_fraction_and_other_fields(jpeg_file, tmp_path):
@@ -263,7 +407,6 @@ def test_preserve_date_generates_no_date_arguments(jpeg_file):
         base_metadata(description="", date_action="set", date_time=normalize_immich_datetime("2020-01-01T00:00:00Z")),
         False,
         existing,
-        writer.keyword_namespaces_for_path(str(jpeg_file)),
     )
     assert not any("Date" in arg or "SubSec" in arg or "OffsetTime" in arg for arg in args)
 
@@ -276,7 +419,6 @@ def test_explicit_clear_date_generates_clear_arguments(jpeg_file):
         base_metadata(date_action="set", date_time=normalize_immich_datetime("2020-01-01T00:00:00Z")),
         False,
         existing,
-        writer.keyword_namespaces_for_path(str(jpeg_file)),
     )
     assert "-EXIF:DateTimeOriginal=" in args
     assert "-EXIF:OffsetTimeOriginal=" in args
@@ -312,8 +454,133 @@ def test_nonzero_exiftool_result_restores_backup(jpeg_file, tmp_path, monkeypatc
     with pytest.raises(ExifToolError, match="write failed"):
         writer.write_metadata(str(jpeg_file), base_metadata(description="x"), base_metadata())
     assert jpeg_file.read_bytes() == before
+    assert list((tmp_path / "backups").iterdir()) == []
+
+
+def test_repeated_success_and_verified_failure_cycles_leave_backup_dir_empty(
+    jpeg_file, tmp_path, monkeypatch
+):
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    backup_dir = tmp_path / "backups"
+
+    writer.write_metadata(
+        str(jpeg_file),
+        base_metadata(description="success one"),
+        base_metadata(),
+    )
+    assert list(backup_dir.iterdir()) == []
+    successful_bytes = jpeg_file.read_bytes()
+
+    original_run = subprocess.run
+
+    def fail_write(command, *args, **kwargs):
+        if "-overwrite_original_in_place" in command:
+            jpeg_file.write_bytes(b"simulated damaged transaction")
+            return subprocess.CompletedProcess(command, 2, stdout="", stderr="fatal")
+        return original_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_write)
+    with pytest.raises(ExifToolError, match="write failed"):
+        writer.write_metadata(
+            str(jpeg_file),
+            base_metadata(description="failed change"),
+            base_metadata(description="success one"),
+        )
+    assert jpeg_file.read_bytes() == successful_bytes
+    assert list(backup_dir.iterdir()) == []
+
+    monkeypatch.setattr(subprocess, "run", original_run)
+    writer.write_metadata(
+        str(jpeg_file),
+        base_metadata(description="success two"),
+        base_metadata(description="success one"),
+    )
+    assert list(backup_dir.iterdir()) == []
+
+
+def test_cleanup_failure_retains_backup_and_manifest_pair(
+    jpeg_file, tmp_path, monkeypatch
+):
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    real_unlink = Path.unlink
+    failed_once = False
+
+    def fail_backup_unlink(path, *args, **kwargs):
+        nonlocal failed_once
+        if path.suffix == ".bak" and not failed_once:
+            failed_once = True
+            raise OSError(5, "simulated cleanup failure")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_backup_unlink)
+    with pytest.raises(ExifToolError, match="transaction backup cleanup failed"):
+        writer.write_metadata(
+            str(jpeg_file), base_metadata(description="written"), base_metadata()
+        )
     assert len(list((tmp_path / "backups").glob("*.bak"))) == 1
     assert len(list((tmp_path / "backups").glob("*.bak.json"))) == 1
+
+
+def test_cleanup_failure_after_verified_rollback_retains_pair(
+    jpeg_file, tmp_path, monkeypatch
+):
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    before = jpeg_file.read_bytes()
+    original_run = subprocess.run
+
+    def fail_write(command, *args, **kwargs):
+        if "-overwrite_original_in_place" in command:
+            jpeg_file.write_bytes(b"damaged")
+            return subprocess.CompletedProcess(command, 2, stdout="", stderr="fatal")
+        return original_run(command, *args, **kwargs)
+
+    real_unlink = Path.unlink
+
+    def fail_backup_unlink(path, *args, **kwargs):
+        if path.suffix == ".bak":
+            raise OSError(5, "simulated cleanup failure after rollback")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_write)
+    monkeypatch.setattr(Path, "unlink", fail_backup_unlink)
+    with pytest.raises(ExifToolError, match="cleanup failed after verified rollback"):
+        writer.write_metadata(
+            str(jpeg_file), base_metadata(description="failed"), base_metadata()
+        )
+    assert jpeg_file.read_bytes() == before
+    assert len(list((tmp_path / "backups").glob("*.bak"))) == 1
+    assert len(list((tmp_path / "backups").glob("*.bak.json"))) == 1
+
+
+def test_write_mode_preflight_blocks_retained_transaction_artifacts(tmp_path):
+    backup_dir = tmp_path / "backups"
+    (backup_dir / "empty" / "nested").mkdir(parents=True)
+    ExifWriter("write", str(backup_dir))  # Empty subdirectories are harmless.
+
+    retained = backup_dir / "nested" / "asset.jpg.transaction.bak"
+    retained.parent.mkdir()
+    retained.write_bytes(b"recovery data")
+    (Path(str(retained) + ".json")).write_text("{}")
+
+    with pytest.raises(ExifToolError, match="retained transaction artifact blocks"):
+        ExifWriter("write", str(backup_dir))
+
+
+def test_existing_writer_preflight_blocks_next_write_after_retained_artifact(
+    jpeg_file, tmp_path
+):
+    backup_dir = tmp_path / "backups"
+    writer = ExifWriter("write", str(backup_dir))
+    backup_dir.mkdir()
+    (backup_dir / "unrecovered.bak.json").write_text("{}")
+
+    before = jpeg_file.read_bytes()
+    with pytest.raises(ExifToolError, match="retained transaction artifact blocks"):
+        writer.write_metadata(
+            str(jpeg_file), base_metadata(description="blocked"), base_metadata()
+        )
+    assert jpeg_file.read_bytes() == before
+    assert sorted(path.name for path in backup_dir.iterdir()) == ["unrecovered.bak.json"]
 
 
 @pytest.mark.parametrize("destination_exists", [True, False])
@@ -378,6 +645,8 @@ def test_verified_rollback_failure_retains_backup_and_manifest(
         writer.write_metadata(str(jpeg_file), base_metadata(description="x"), base_metadata())
     assert len(list((tmp_path / "backups").glob("*.bak"))) == 1
     assert len(list((tmp_path / "backups").glob("*.bak.json"))) == 1
+    with pytest.raises(ExifToolError, match="retained transaction artifact blocks"):
+        ExifWriter("write", str(tmp_path / "backups"))
 
 
 def test_transient_exiftool_rename_failure_retries_only_after_verified_restore(
@@ -424,11 +693,10 @@ def test_readback_mismatch_restores_backup(jpeg_file, tmp_path, monkeypatch):
     with pytest.raises(ExifToolError, match="verification"):
         writer.write_metadata(str(jpeg_file), base_metadata(description="x"), base_metadata())
     assert jpeg_file.read_bytes() == before
-    assert len(list((tmp_path / "backups").glob("*.bak"))) == 1
-    assert len(list((tmp_path / "backups").glob("*.bak.json"))) == 1
+    assert list((tmp_path / "backups").iterdir()) == []
 
 
-def test_payload_mismatch_rolls_back_and_retains_transaction(jpeg_file, tmp_path, monkeypatch):
+def test_payload_mismatch_rolls_back_and_cleans_transaction(jpeg_file, tmp_path, monkeypatch):
     writer = ExifWriter("write", str(tmp_path / "backups"))
     before = jpeg_file.read_bytes()
     calls = 0
@@ -444,11 +712,10 @@ def test_payload_mismatch_rolls_back_and_retains_transaction(jpeg_file, tmp_path
     with pytest.raises(ExifToolError, match="payload verification failed"):
         writer.write_metadata(str(jpeg_file), base_metadata(description="x"), base_metadata())
     assert jpeg_file.read_bytes() == before
-    assert len(list((tmp_path / "backups").glob("*.bak"))) == 1
-    assert len(list((tmp_path / "backups").glob("*.bak.json"))) == 1
+    assert list((tmp_path / "backups").iterdir()) == []
 
 
-def test_unavailable_payload_verifier_fails_before_write_and_retains_transaction(
+def test_unavailable_payload_verifier_fails_before_write_and_cleans_transaction(
     jpeg_file, tmp_path, monkeypatch
 ):
     writer = ExifWriter("write", str(tmp_path / "backups"))
@@ -461,5 +728,4 @@ def test_unavailable_payload_verifier_fails_before_write_and_retains_transaction
     with pytest.raises(ExifToolError, match="unavailable"):
         writer.write_metadata(str(jpeg_file), base_metadata(description="x"), base_metadata())
     assert jpeg_file.read_bytes() == before
-    assert len(list((tmp_path / "backups").glob("*.bak"))) == 1
-    assert len(list((tmp_path / "backups").glob("*.bak.json"))) == 1
+    assert list((tmp_path / "backups").iterdir()) == []

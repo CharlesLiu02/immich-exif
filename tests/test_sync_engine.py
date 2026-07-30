@@ -1,3 +1,4 @@
+import subprocess
 
 from src.exif_writer import ExifWriter, WriteResult
 from src.immich_client import AlbumMapResult
@@ -102,6 +103,81 @@ def test_write_new_asset_seeds_without_writer_or_file_touch(
     )
     assert state.get_asset_metadata("new")["albums"] == ["Imported"]
     assert any("SEED ONLY" in message and "asset=new" in message for message in caplog.messages)
+
+
+def test_seeded_asset_later_album_assignment_with_existing_root_commits_without_write(
+    jpeg_file, tmp_path, monkeypatch
+):
+    state = StateManager(str(tmp_path / "state.json"))
+    state.set_baseline_complete()
+    state.save()
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    subprocess.run(
+        [
+            "exiftool",
+            "-overwrite_original_in_place",
+            "-XMP-digiKam:TagsList=summer_trip",
+            str(jpeg_file),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    before = jpeg_file.read_bytes()
+    before_stat = jpeg_file.stat()
+
+    first_client = FakeClient([asset("new", jpeg_file.name)], AlbumMapResult({}, 1))
+    assert SyncEngine(first_client, writer, state, str(tmp_path), "write").run_sync() == (1, 0)
+    assert state.get_asset_metadata("new")["albums"] == []
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("existing root must not invoke a media transaction")
+
+    monkeypatch.setattr(writer, "_create_backup", forbidden)
+    second_client = FakeClient(
+        [asset("new", jpeg_file.name)],
+        AlbumMapResult({"new": ["Summer Trip"]}, 1),
+    )
+    assert SyncEngine(second_client, writer, state, str(tmp_path), "write").run_sync() == (1, 0)
+    assert state.get_asset_metadata("new")["albums"] == ["Summer Trip"]
+    assert jpeg_file.read_bytes() == before
+    after_stat = jpeg_file.stat()
+    assert (after_stat.st_mtime_ns, after_stat.st_size) == (
+        before_stat.st_mtime_ns,
+        before_stat.st_size,
+    )
+    assert not (tmp_path / "backups").exists()
+
+
+def test_album_removal_commits_snapshot_without_deleting_tag_or_writing(
+    jpeg_file, tmp_path, monkeypatch
+):
+    state = StateManager(str(tmp_path / "state.json"))
+    state.set_baseline_complete()
+    old_asset = asset("owned", jpeg_file.name)
+    state.set_asset_metadata("owned", map_asset_metadata(old_asset, ["Summer Trip"]))
+    state.save()
+    subprocess.run(
+        [
+            "exiftool",
+            "-overwrite_original_in_place",
+            "-XMP-digiKam:TagsList=summer_trip/city",
+            str(jpeg_file),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    before = jpeg_file.read_bytes()
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("album removal must not invoke a media transaction")
+
+    monkeypatch.setattr(writer, "_create_backup", forbidden)
+    client = FakeClient([asset("owned", jpeg_file.name)], AlbumMapResult({}, 1))
+    assert SyncEngine(client, writer, state, str(tmp_path), "write").run_sync() == (1, 0)
+    assert state.get_asset_metadata("owned")["albums"] == []
+    assert jpeg_file.read_bytes() == before
+    assert not (tmp_path / "backups").exists()
 
 
 def test_dry_run_new_asset_reports_seed_without_state_advance(
