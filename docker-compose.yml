@@ -9,7 +9,7 @@ services:
       - /etc/komodo/runtime/immich-exif/state:/app/state:rw
       - /etc/komodo/runtime/immich-exif/logs:/app/logs:rw
       - /etc/komodo/runtime/immich-exif/backups:/app/backups:rw
-      - /mnt/storage_share/charles/photos:/mnt/storage_share/charles/photos:ro
+      - /mnt/storage_share/charles/photos:/mnt/storage_share/charles/photos:rw
     environment:
-      - OPERATION_MODE=dry-run
-    restart: "no"
+      - OPERATION_MODE=write
+    restart: unless-stopped
