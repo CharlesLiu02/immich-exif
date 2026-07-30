@@ -1,6 +1,7 @@
 
-from src.exif_writer import ExifWriter
+from src.exif_writer import ExifWriter, WriteResult
 from src.immich_client import AlbumMapResult
+from src.metadata import map_asset_metadata
 from src.state_manager import StateManager
 from src.sync_engine import SyncEngine
 
@@ -70,6 +71,110 @@ def test_dry_run_does_not_advance_state(jpeg_file, tmp_path):
     assert engine.run_sync() == (1, 0)
     assert state.get_last_sync_time() == old_time
     assert state.get_asset_metadata("a") is None
+
+
+def test_write_new_asset_seeds_without_writer_or_file_touch(
+    jpeg_file, tmp_path, monkeypatch, caplog
+):
+    state = StateManager(str(tmp_path / "state.json"))
+    state.set_baseline_complete()
+    state.save()
+    client = FakeClient(
+        [asset("new", jpeg_file.name)], AlbumMapResult({"new": ["Imported"]}, 1)
+    )
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("new asset seed invoked ExifTool")
+
+    monkeypatch.setattr(writer, "read_metadata", forbidden)
+    monkeypatch.setattr(writer, "write_metadata", forbidden)
+    before = jpeg_file.read_bytes()
+    before_stat = jpeg_file.stat()
+    with caplog.at_level("INFO"):
+        result = SyncEngine(client, writer, state, str(tmp_path), "write").run_sync()
+    assert result == (1, 0)
+    assert jpeg_file.read_bytes() == before
+    after_stat = jpeg_file.stat()
+    assert (after_stat.st_mtime_ns, after_stat.st_size) == (
+        before_stat.st_mtime_ns,
+        before_stat.st_size,
+    )
+    assert state.get_asset_metadata("new")["albums"] == ["Imported"]
+    assert any("SEED ONLY" in message and "asset=new" in message for message in caplog.messages)
+
+
+def test_dry_run_new_asset_reports_seed_without_state_advance(
+    jpeg_file, tmp_path, monkeypatch, caplog
+):
+    state = StateManager(str(tmp_path / "state.json"))
+    writer = ExifWriter("dry-run")
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("new dry-run seed touched ExifTool")
+
+    monkeypatch.setattr(writer, "write_metadata", forbidden)
+    client = FakeClient([asset("new", jpeg_file.name)], AlbumMapResult({}, 0))
+    with caplog.at_level("INFO"):
+        result = SyncEngine(client, writer, state, str(tmp_path), "dry-run").run_sync()
+    assert result == (1, 0)
+    assert state.get_asset_metadata("new") is None
+    assert any("would seed ownership state" in message for message in caplog.messages)
+
+
+def test_error_cycle_discards_staged_new_asset_seeds(jpeg_file, tmp_path):
+    state_path = tmp_path / "state.json"
+    state = StateManager(str(state_path))
+    state.set_baseline_complete()
+    state.set_last_sync_time("2000-01-01T00:00:00Z")
+    state.save()
+    good = asset("a-good", jpeg_file.name)
+    missing = asset("z-missing", "missing.jpg")
+    client = FakeClient([good, missing], AlbumMapResult({}, 0))
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+
+    # The new-asset seed path intentionally does not require a present media
+    # file. Force a later, existing-state asset down normal path validation so
+    # the cycle fails after the first seed has been staged.
+    state.set_asset_metadata("z-missing", {
+        "albums": [], "is_favorite": True, "description": "", "latitude": None,
+        "longitude": None, "date_action": "preserve", "date_time": None,
+        "original_path": "missing.jpg",
+    })
+    state.save()
+    assert SyncEngine(client, writer, state, str(tmp_path), "write").run_sync() == (1, 1)
+    assert state.get_asset_metadata("a-good") is None
+    assert state.get_last_sync_time() == "2000-01-01T00:00:00Z"
+    reloaded = StateManager(str(state_path))
+    assert reloaded.get_asset_metadata("a-good") is None
+    assert reloaded.get_last_sync_time() == "2000-01-01T00:00:00Z"
+
+
+def test_write_existing_owned_asset_keeps_normal_writer_path(
+    jpeg_file, tmp_path, monkeypatch
+):
+    state = StateManager(str(tmp_path / "state.json"))
+    state.set_baseline_complete()
+    old = asset("owned", jpeg_file.name)
+    old["exifInfo"]["description"] = "old"
+    current = asset("owned", jpeg_file.name)
+    current["exifInfo"]["description"] = "new"
+    state.set_asset_metadata("owned", map_asset_metadata(old, []))
+    state.save()
+    client = FakeClient([current], AlbumMapResult({}, 0))
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    calls = []
+
+    def observed(file_path, metadata, previous):
+        calls.append((file_path, metadata, previous))
+        return WriteResult(True, "written", changed_fields=["description"])
+
+    monkeypatch.setattr(writer, "write_metadata", observed)
+    assert SyncEngine(client, writer, state, str(tmp_path), "write").run_sync() == (1, 0)
+    assert len(calls) == 1
+    assert calls[0][1]["description"] == "new"
+    assert calls[0][2]["description"] == "old"
+    assert state.get_asset_metadata("owned")["description"] == "new"
 
 
 def test_path_escape_fails_closed(jpeg_file, tmp_path):

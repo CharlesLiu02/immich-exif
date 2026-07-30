@@ -199,7 +199,7 @@ def test_nonzero_exiftool_result_restores_backup(jpeg_file, tmp_path, monkeypatc
     original_run = subprocess.run
 
     def fake_run(command, *args, **kwargs):
-        if "-overwrite_original" in command:
+        if "-overwrite_original_in_place" in command:
             jpeg_file.write_bytes(b"corrupted")
             return subprocess.CompletedProcess(command, 2, stdout="", stderr="Error: simulated")
         return original_run(command, *args, **kwargs)
@@ -210,6 +210,103 @@ def test_nonzero_exiftool_result_restores_backup(jpeg_file, tmp_path, monkeypatc
     assert jpeg_file.read_bytes() == before
     assert len(list((tmp_path / "backups").glob("*.bak"))) == 1
     assert len(list((tmp_path / "backups").glob("*.bak.json"))) == 1
+
+
+@pytest.mark.parametrize("destination_exists", [True, False])
+def test_direct_rollback_restores_existing_or_missing_destination(
+    tmp_path, destination_exists
+):
+    backup = tmp_path / "backup.bin"
+    destination = tmp_path / "library" / "asset.bin"
+    destination.parent.mkdir()
+    expected = b"verified backup content" * 1024
+    backup.write_bytes(expected)
+    if destination_exists:
+        destination.write_bytes(b"damaged")
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    writer._restore_backup(str(backup), str(destination))
+    assert destination.read_bytes() == expected
+
+
+def test_direct_rollback_retries_transient_destination_error(tmp_path, monkeypatch):
+    backup = tmp_path / "backup.bin"
+    destination = tmp_path / "asset.bin"
+    backup.write_bytes(b"safe")
+    destination.write_bytes(b"damaged")
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    writer.RESTORE_RETRY_DELAY = 0
+    real_open = writer._open_restore_destination
+    calls = 0
+
+    def transient(path):
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise OSError(11, "Resource temporarily unavailable")
+        return real_open(path)
+
+    monkeypatch.setattr(writer, "_open_restore_destination", transient)
+    writer._restore_backup(str(backup), str(destination))
+    assert calls == 3
+    assert destination.read_bytes() == b"safe"
+
+
+def test_verified_rollback_failure_retains_backup_and_manifest(
+    jpeg_file, tmp_path, monkeypatch
+):
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    writer.RESTORE_ATTEMPTS = 2
+    writer.RESTORE_RETRY_DELAY = 0
+    original_run = subprocess.run
+
+    def fake_run(command, *args, **kwargs):
+        if "-overwrite_original_in_place" in command:
+            jpeg_file.write_bytes(b"corrupted")
+            return subprocess.CompletedProcess(command, 2, stdout="", stderr="fatal")
+        return original_run(command, *args, **kwargs)
+
+    def unavailable(_destination):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(writer, "_open_restore_destination", unavailable)
+    with pytest.raises(ExifToolError, match="automatic rollback failed"):
+        writer.write_metadata(str(jpeg_file), base_metadata(description="x"), base_metadata())
+    assert len(list((tmp_path / "backups").glob("*.bak"))) == 1
+    assert len(list((tmp_path / "backups").glob("*.bak.json"))) == 1
+
+
+def test_transient_exiftool_rename_failure_retries_only_after_verified_restore(
+    jpeg_file, tmp_path, monkeypatch
+):
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    writer.WRITE_RETRY_DELAY = 0
+    original_run = subprocess.run
+    write_calls = 0
+    restored_before_retry = False
+    original_bytes = jpeg_file.read_bytes()
+
+    def fake_run(command, *args, **kwargs):
+        nonlocal write_calls, restored_before_retry
+        if "-overwrite_original_in_place" not in command:
+            return original_run(command, *args, **kwargs)
+        write_calls += 1
+        if write_calls == 1:
+            jpeg_file.write_bytes(b"ambiguous CIFS result")
+            return subprocess.CompletedProcess(
+                command, 1, stdout="", stderr="Error renaming temporary file"
+            )
+        restored_before_retry = jpeg_file.read_bytes() == original_bytes
+        return original_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    result = writer.write_metadata(
+        str(jpeg_file), base_metadata(description="retried"), base_metadata()
+    )
+    assert result.status == "written"
+    assert write_calls == 2
+    assert restored_before_retry
+    assert list((tmp_path / "backups").iterdir()) == []
 
 
 def test_readback_mismatch_restores_backup(jpeg_file, tmp_path, monkeypatch):

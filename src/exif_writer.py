@@ -11,6 +11,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -58,6 +59,10 @@ class ExifWriter:
         ".heif", ".dng", ".cr2", ".nef", ".arw",
     }
     VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".3gp"}
+    RESTORE_ATTEMPTS = 5
+    RESTORE_RETRY_DELAY = 0.1
+    WRITE_ATTEMPTS = 2
+    WRITE_RETRY_DELAY = 0.25
     # AVI/MKV/WebM/GIF are intentionally excluded: ExifTool commonly cannot
     # update the requested standard fields safely/in-place for those containers.
 
@@ -475,24 +480,71 @@ class ExifWriter:
             return self._video_payload_digest(file_path)
         raise UnsupportedFormatError(f"no payload verifier for media kind: {kind}")
 
+    @staticmethod
+    def _open_restore_destination(destination: Path):
+        """Open an existing or missing destination without rename semantics."""
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        flags |= getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(destination, flags, 0o600)
+        return os.fdopen(descriptor, "wb")
+
     def _restore_backup(self, backup_path: str, file_path: str) -> None:
-        """Restore the complete file and durably replace the failed write."""
+        """Restore bytes directly for CIFS/SMB and verify the complete result.
+
+        CIFS can reject or briefly lose ExifTool's rename targets, and a failed
+        server-side rename may leave a destination whose directory entry exists
+        while its reported link count is zero. Avoid another rename entirely:
+        retry opening the destination, truncate/write it in place, fsync, copy
+        stat where supported, then require a full SHA-256 match.
+        """
         backup = Path(backup_path)
         destination = Path(file_path)
-        temporary = destination.parent / f".{destination.name}.{uuid.uuid4().hex}.restore"
-        try:
-            with open(backup, "rb") as source_stream, open(temporary, "xb") as target_stream:
-                shutil.copyfileobj(source_stream, target_stream)
-                target_stream.flush()
-                os.fsync(target_stream.fileno())
-            shutil.copystat(backup, temporary, follow_symlinks=False)
-            os.replace(temporary, destination)
-            self._fsync_directory(destination.parent)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
-        if self._sha256(str(destination)) != self._sha256(str(backup)):
-            raise ExifToolError("automatic rollback full-file hash verification failed")
+        expected_sha256 = self._sha256(str(backup))
+        last_error: Optional[BaseException] = None
+        for attempt in range(1, self.RESTORE_ATTEMPTS + 1):
+            try:
+                with open(backup, "rb") as source_stream, self._open_restore_destination(
+                    destination
+                ) as target_stream:
+                    shutil.copyfileobj(source_stream, target_stream)
+                    target_stream.flush()
+                    os.fsync(target_stream.fileno())
+                try:
+                    shutil.copystat(backup, destination, follow_symlinks=False)
+                except OSError as exc:
+                    # CIFS mounts commonly prohibit ownership/timestamp updates;
+                    # content recovery is still valid and hash-verified.
+                    logger.warning(
+                        "Rollback restored bytes but could not copy stat path=%s error=%s",
+                        destination,
+                        exc,
+                    )
+                with open(destination, "rb") as restored_stream:
+                    os.fsync(restored_stream.fileno())
+                if self._sha256(str(destination)) != expected_sha256:
+                    raise ExifToolError(
+                        "automatic rollback full-file hash verification failed"
+                    )
+                self._fsync_directory(destination.parent)
+                return
+            except (OSError, ExifToolError) as exc:
+                last_error = exc
+                if attempt == self.RESTORE_ATTEMPTS:
+                    break
+                delay = self.RESTORE_RETRY_DELAY * (2 ** (attempt - 1))
+                logger.warning(
+                    "Rollback attempt %d/%d failed for %s; retrying in %.2fs: %s",
+                    attempt,
+                    self.RESTORE_ATTEMPTS,
+                    destination,
+                    delay,
+                    exc,
+                )
+                time.sleep(delay)
+        raise ExifToolError(
+            f"automatic rollback failed after {self.RESTORE_ATTEMPTS} attempts: {last_error}"
+        ) from last_error
 
     def _cleanup_transaction(self, backup_path: str, manifest_path: str) -> None:
         """Remove successful transaction artifacts, preserving the pair on failure."""
@@ -552,6 +604,23 @@ class ExifWriter:
         if failures:
             raise ExifToolError("post-write verification failed: " + "; ".join(failures))
 
+    @staticmethod
+    def _is_retryable_write_failure(completed: subprocess.CompletedProcess) -> bool:
+        """Recognize only transient filesystem failures observed on SMB/CIFS."""
+        message = "\n".join((completed.stdout or "", completed.stderr or ""))
+        patterns = (
+            r"error renaming temporary file",
+            r"resource temporarily unavailable",
+            r"device or resource busy",
+            r"stale file handle",
+            r"transport endpoint.*(?:unavailable|disconnected)",
+            r"input/output error",
+            r"sharing violation",
+        )
+        return completed.returncode != 0 and any(
+            re.search(pattern, message, re.IGNORECASE) for pattern in patterns
+        )
+
     def _log_field_diffs(
         self,
         file_path: str,
@@ -595,8 +664,12 @@ class ExifWriter:
 
         backup, manifest = self._create_backup(file_path)
         command = [
-            self.exiftool_path, "-api", "QuickTimeUTC=1", "-overwrite_original",
-            *args, file_path,
+            self.exiftool_path, "-api", "QuickTimeUTC=1",
+            # ExifTool documents that this mode copies its completed temporary
+            # file over the original instead of replacing it by rename. That is
+            # slower, but avoids CIFS rename/unlink races and preserves the
+            # destination directory entry.
+            "-overwrite_original_in_place", *args, file_path,
         ]
         logger.info("Writing metadata to %s fields=%s backup=%s", file_path, changed, backup)
         write_attempted = False
@@ -607,10 +680,34 @@ class ExifWriter:
                     "source changed after transactional backup; refusing metadata write"
                 )
             write_attempted = True
-            completed = subprocess.run(command, capture_output=True, text=True, check=False)
+            completed = None
+            for attempt in range(1, self.WRITE_ATTEMPTS + 1):
+                completed = subprocess.run(
+                    command, capture_output=True, text=True, check=False
+                )
+                if completed.returncode == 0:
+                    break
+                if (
+                    attempt == self.WRITE_ATTEMPTS
+                    or not self._is_retryable_write_failure(completed)
+                ):
+                    break
+                # An ExifTool filesystem error has ambiguous effects. A retry is
+                # safe only after direct rollback has restored and hash-verified
+                # the exact transaction backup.
+                self._restore_backup(backup, file_path)
+                logger.warning(
+                    "Transient ExifTool filesystem failure; restored verified "
+                    "backup and retrying write transaction in %.2fs",
+                    self.WRITE_RETRY_DELAY,
+                )
+                time.sleep(self.WRITE_RETRY_DELAY)
+            assert completed is not None
             combined = "\n".join((completed.stdout, completed.stderr)).strip()
             if completed.returncode != 0:
-                raise ExifToolError(f"ExifTool write failed ({completed.returncode}): {combined}")
+                raise ExifToolError(
+                    f"ExifTool write failed ({completed.returncode}): {combined}"
+                )
             if not re.search(r"\b1 (?:image )?files? updated\b", combined, re.IGNORECASE):
                 raise ExifToolError(f"ExifTool did not confirm one updated file: {combined!r}")
             if re.search(r"\b(?:error|failed)\b", completed.stderr, re.IGNORECASE):

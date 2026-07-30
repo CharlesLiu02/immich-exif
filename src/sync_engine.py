@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from .exif_writer import ExifToolError, ExifWriter, UnsupportedFormatError
 from .immich_client import AlbumMapResult, ImmichApiClient, ImmichApiError
@@ -47,6 +47,7 @@ class SyncEngine:
         last_sync_time = self.state_manager.get_last_sync_time() or "1800-01-01T00:00:00.000Z"
         processed = 0
         errors = 0
+        staged_updates: Dict[str, Dict[str, Any]] = {}
 
         try:
             album_result = self.client.build_asset_album_map()
@@ -71,29 +72,41 @@ class SyncEngine:
             for asset_id in sorted(assets_to_process):
                 try:
                     asset = self.client.get_asset_by_id(asset_id)
-                    outcome = self._process_asset(asset, album_result.asset_albums)
+                    outcome, staged_metadata = self._process_asset(
+                        asset, album_result.asset_albums
+                    )
                     if outcome:
                         processed += 1
+                    if staged_metadata is not None:
+                        staged_updates[asset_id] = staged_metadata
                 except (ImmichApiError, MetadataValidationError, ExifToolError,
                         UnsupportedFormatError, OSError, ValueError) as exc:
                     errors += 1
                     logger.error("Asset %s failed safely: %s", asset_id, exc)
 
             if errors:
-                logger.error("Sync had %d errors; cursor and album health state will not advance", errors)
+                logger.error(
+                    "Sync had %d errors; discarding %d staged asset updates and "
+                    "not advancing cursor/album health state",
+                    errors,
+                    len(staged_updates),
+                )
             else:
                 if self.mode in {"baseline", "write"}:
-                    self.state_manager.set_album_count(album_result.album_count)
-                    self.state_manager.set_last_sync_time(datetime.now(timezone.utc).isoformat())
-                    if self.mode == "baseline":
-                        self.state_manager.set_baseline_complete()
-                self.state_manager.save()
+                    self.state_manager.commit_sync(
+                        staged_updates,
+                        album_result.album_count,
+                        datetime.now(timezone.utc).isoformat(),
+                        baseline_complete=self.mode == "baseline",
+                    )
         except Exception as exc:
             logger.error("Sync aborted safely: %s", exc)
             return processed, errors + 1
         return processed, errors
 
-    def _process_asset(self, asset: Dict[str, Any], album_map: Dict[str, list]) -> bool:
+    def _process_asset(
+        self, asset: Dict[str, Any], album_map: Dict[str, list]
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         asset_id = asset.get("id")
         if not asset_id:
             raise MetadataValidationError("asset missing id")
@@ -106,19 +119,37 @@ class SyncEngine:
             # invoke no ExifTool write. State ownership starts strictly from the
             # current Immich values.
             self._get_file_path(metadata["original_path"])
-            self.state_manager.merge_asset_metadata(asset_id, metadata)
-            return True
+            return True, StateManager.merge_metadata(previous or {}, metadata)
+
+        if previous is None:
+            # New external-library assets normally arrive with canonical
+            # metadata already embedded before Immich import. Adopt Immich's
+            # current values as the ownership baseline; writing from an empty
+            # ledger would otherwise duplicate/reinterpret those values.
+            if self.mode == "write":
+                logger.info(
+                    "SEED ONLY: asset=%s is not in ownership state; recording "
+                    "current Immich metadata without reading or writing media",
+                    asset_id,
+                )
+                return True, metadata
+            logger.info(
+                "DRY RUN: would seed ownership state for new asset=%s; no media "
+                "read/write and no state advancement",
+                asset_id,
+            )
+            return True, None
 
         if not self.state_manager.has_metadata_changed(asset_id, metadata):
-            return False
+            return False, None
 
         file_path = self._get_file_path(metadata["original_path"])
         result = self.exif_writer.write_metadata(file_path, metadata, previous)
         if result.ok and self.mode == "write":
-            self.state_manager.merge_asset_metadata(asset_id, metadata)
+            return True, StateManager.merge_metadata(previous, metadata)
         # Dry-run never mutates ownership/cursors, so every later dry-run remains
         # an honest preview against the last committed write/baseline state.
-        return result.ok
+        return result.ok, None
 
     def _get_file_path(self, original_path: str) -> str:
         if not original_path:
