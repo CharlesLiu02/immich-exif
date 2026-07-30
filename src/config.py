@@ -113,10 +113,10 @@ class Config:
 
     @property
     def write_albums(self) -> bool:
-        # Album membership is portable metadata by default. Operators can still
-        # disable album writeback without disabling other owned fields.
+        # Album membership is managed manually by default. Operators may opt in
+        # without affecting other owned metadata fields.
         return _configured_bool(
-            self._config.get("sync", {}).get("write_albums", True),
+            self._config.get("sync", {}).get("write_albums", False),
             "sync.write_albums",
         )
 

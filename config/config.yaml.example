@@ -20,9 +20,9 @@ sync:
   #   write    real writes; requires a completed baseline and backup_dir
   mode: "dry-run"
   interval: 900
-  # Write missing album roots to XMP-digiKam:TagsList. Album removals never
-  # remove tags. Environment override: WRITE_ALBUMS=true|false.
-  write_albums: true
+  # Album membership is managed manually by default. Optional writeback appends
+  # missing roots to XMP-digiKam:TagsList. Environment: WRITE_ALBUMS=true|false.
+  write_albums: false
   # There is no max-assets setting/cap; complete API pagination is processed.
   # Useful for staged baseline/preview runs and CI.
   run_once: false

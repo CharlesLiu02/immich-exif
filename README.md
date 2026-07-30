@@ -63,7 +63,7 @@ paths:
   backup_dir: /app/backups
 sync:
   mode: write
-  write_albums: true  # default; override with WRITE_ALBUMS=false
+  write_albums: false  # albums are managed manually; optional override
   run_once: true   # recommended for the first real batch
 ```
 
@@ -75,7 +75,7 @@ After validating a small first run, `run_once` may be set to `false` for interva
 
 - New `sync.mode`: `dry-run` (default), `baseline`, or `write`.
 - New `sync.run_once` boolean.
-- New `sync.write_albums` boolean, default `true`, with `WRITE_ALBUMS=true|false` environment override.
+- New `sync.write_albums` boolean, default `false`, with `WRITE_ALBUMS=true|false` environment override.
 - New `paths.state_file` (default `/app/state/sync_state.json`).
 - New mandatory `paths.backup_dir` for writes.
 - There is deliberately **no maximum-assets cap**: every asset returned by complete Immich pagination, plus state-owned assets needing album-removal checks, is processed. Safety comes from dry-run/baseline staging and per-file transactions rather than silently truncating a cycle.
@@ -93,7 +93,7 @@ State records the prior Immich snapshot used to detect field changes. Album meta
 - Removing an asset from an Immich album only advances the state snapshot and logs that tag-derived membership may re-add it. Exact roots and descendants remain. A rename is therefore removal plus addition: add the new root and preserve the old tag hierarchy.
 - `IPTC:Keywords` and `XMP-dc:Subject` are outside album ownership and remain untouched.
 
-`sync.write_albums` defaults to `true`. Setting it to `false` disables album-tag additions while preserving normal state tracking and all non-album writeback behavior.
+`sync.write_albums` defaults to `false`: album changes advance internal state but never modify files. Setting it to `true` opts into additions-only album-tag writeback. Non-album writeback is unaffected.
 
 Description, favorite/rating, GPS, and capture-date fields remain field-owned after baseline or a new-asset seed. A mixed transaction writes only changed non-album fields plus any genuinely missing added album roots. Each complete original-file backup is the recovery boundary during a transaction and is retained only when rollback or cleanup fails.
 

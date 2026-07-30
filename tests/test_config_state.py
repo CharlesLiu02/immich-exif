@@ -24,7 +24,7 @@ def config_file(tmp_path, mode=None, backup=True):
 def test_config_defaults_to_dry_run(tmp_path):
     config = Config(str(config_file(tmp_path)))
     assert config.operation_mode == "dry-run"
-    assert config.write_albums is True
+    assert config.write_albums is False
 
 
 @pytest.mark.parametrize(
