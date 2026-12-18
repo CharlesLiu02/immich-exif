@@ -1,5 +1,20 @@
 # Test results
 
+## Immich v2/v3 API compatibility — 2026-12-18 UTC
+
+Change: album membership is read with `POST /api/search/metadata` (`albumIds`, timeline+archive) and must equal each owned album's `assetCount`, because Immich v3 removed `assets` from album responses. Asset scans now send `visibility: timeline` (v3 changed the omitted default) and paginate with `nextPage` instead of treating per-page `total` as a page count.
+
+```text
+$ pytest -q        # python:3.11-slim + ExifTool + ffmpeg, IMMICH_EXIF_TEST_HEIC set
+119 passed          # 95 before this change, same toolchain
+$ ruff check src tests        # ruff 0.4.10
+All checks passed!
+```
+
+Read-only live check against production Immich 2.7.5 (old code vs new code, same container image, config/state/media read-only): identical album map (12 albums, 1,093 assets, same hash), identical full asset scan (1,101 assets, same hash), identical cursor scan, and identical dry-run (0 planned writes, 0 errors, state copy unchanged).
+
+## Hardened writer — 2026-07-30 UTC
+
 Validated in the isolated worktree on 2026-07-30 UTC. No production photo library, Immich API, homelab repository, deployment, or running service was used.
 
 ## Automated tests

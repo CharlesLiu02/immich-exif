@@ -1,0 +1,18 @@
+[
+    {
+        "id": "album-one",
+        "albumName": "Summer",
+        "albumUsers": [{"role": "owner", "user": {"id": "user-1", "name": "admin"}}],
+        "assetCount": 2,
+        "shared": false,
+        "hasSharedLink": false
+    },
+    {
+        "id": "album-two",
+        "albumName": "Family",
+        "albumUsers": [{"role": "owner", "user": {"id": "user-1", "name": "admin"}}],
+        "assetCount": 1,
+        "shared": false,
+        "hasSharedLink": false
+    }
+]
