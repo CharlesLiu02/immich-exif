@@ -47,6 +47,15 @@ class PayloadDigest:
     digest: str
 
 
+@dataclass(frozen=True)
+class GpsCoordinates:
+    """Expected ISO 6709 GPSCoordinates value for readback verification."""
+
+    latitude: float
+    longitude: float
+    altitude: Optional[float] = None
+
+
 class ExifWriter:
     """Plan and perform narrowly-owned metadata changes.
 
@@ -60,6 +69,17 @@ class ExifWriter:
         ".heif", ".dng", ".cr2", ".nef", ".arw",
     }
     VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".3gp"}
+    # ExifTool cannot write EXIF GPS into QuickTime containers. Video location
+    # lives in ISO 6709 GPSCoordinates atoms: Apple writes Keys, Android/other
+    # cameras write UserData (and occasionally ItemList). Keys is always
+    # written; the others are updated only when already present so no reader
+    # sees a stale coordinate.
+    VIDEO_GPS_PRIMARY = "Keys:GPSCoordinates"
+    VIDEO_GPS_OPTIONAL = ("UserData:GPSCoordinates", "ItemList:GPSCoordinates")
+    # Device capture dates that Immich (DateTimeOriginal > CreationDate >
+    # CreateDate) and most readers prefer over QuickTime:CreateDate. A date edit
+    # must update whichever of these the file already carries.
+    VIDEO_CAPTURE_DATE_TAGS = ("Keys:CreationDate", "UserData:DateTimeOriginal")
     ALBUM_TAG = "XMP-digiKam:TagsList"
     # Safe roots are deliberately ASCII. This makes the display-name transform
     # reversible and prevents Unicode punctuation or slash-like characters from
@@ -211,7 +231,10 @@ class ExifWriter:
             "-EXIF:DateTimeOriginal", "-EXIF:CreateDate",
             "-EXIF:OffsetTimeOriginal", "-EXIF:OffsetTimeDigitized",
             "-EXIF:SubSecTimeOriginal", "-EXIF:SubSecTimeDigitized",
-            "-QuickTime:CreateDate", "-QuickTime:ModifyDate", file_path,
+            "-QuickTime:CreateDate", "-QuickTime:ModifyDate",
+            f"-{self.VIDEO_GPS_PRIMARY}", *(f"-{tag}" for tag in self.VIDEO_GPS_OPTIONAL),
+            *(f"-{tag}" for tag in self.VIDEO_CAPTURE_DATE_TAGS),
+            "-Composite:GPSLatitude", "-Composite:GPSLongitude", file_path,
         ]
         completed = subprocess.run(command, capture_output=True, text=True, check=False)
         if completed.returncode != 0:
@@ -337,7 +360,9 @@ class ExifWriter:
         if coordinates != previous_coordinates:
             if (coordinates[0] is None) != (coordinates[1] is None):
                 raise ValueError("latitude and longitude must both be set or both be null")
-            if coordinates[0] is None:
+            if is_video:
+                self._plan_video_location(coordinates, existing, args, expected)
+            elif coordinates[0] is None:
                 for tag in ("EXIF:GPSLatitude", "EXIF:GPSLongitude", "EXIF:GPSLatitudeRef", "EXIF:GPSLongitudeRef"):
                     args.append(f"-{tag}=")
                 expected["EXIF:GPSLatitude"] = None
@@ -374,6 +399,12 @@ class ExifWriter:
                 for tag in tags:
                     args.append(f"-{tag}={value}")
                     expected[tag] = value or None
+                capture = self._video_capture_date(current_date) if date_action == "set" else ""
+                for tag in self.VIDEO_CAPTURE_DATE_TAGS:
+                    if self._tag(existing, tag) in (None, ""):
+                        continue
+                    args.append(f"-{tag}={capture}")
+                    expected[tag] = capture or None
             else:
                 main_tags = ["EXIF:DateTimeOriginal", "EXIF:CreateDate"]
                 offset_tags = ["EXIF:OffsetTimeOriginal", "EXIF:OffsetTimeDigitized"]
@@ -393,6 +424,73 @@ class ExifWriter:
             changed.append("date_time")
 
         return args, changed, expected
+
+    @staticmethod
+    def _format_degrees(value: float) -> str:
+        """Fixed-point text; repr() can emit exponents ExifTool won't parse."""
+        text = f"{value:.10f}".rstrip("0").rstrip(".")
+        return "0" if text in {"-0", ""} else text
+
+    @staticmethod
+    def _coordinate_altitude(value: Any) -> Optional[float]:
+        """Altitude from a numeric (-n) ISO 6709 readback, failing closed."""
+        if value is None or value == "":
+            return None
+        parts = str(value).split()
+        try:
+            numbers = [float(part) for part in parts]
+        except ValueError as exc:
+            raise ValueError(f"unparseable existing GPSCoordinates: {value!r}") from exc
+        if len(numbers) not in {2, 3}:
+            raise ValueError(f"unparseable existing GPSCoordinates: {value!r}")
+        return numbers[2] if len(numbers) == 3 else None
+
+    def _plan_video_location(
+        self,
+        coordinates: tuple[Any, Any],
+        existing: Dict[str, Any],
+        args: List[str],
+        expected: Dict[str, Any],
+    ) -> None:
+        """Write video location to QuickTime GPSCoordinates atoms.
+
+        Keys is always written. UserData/ItemList atoms are rewritten only when
+        present so a stale camera coordinate cannot shadow the edit. Existing
+        per-atom altitude is preserved because a two-value write drops it. The
+        Composite position (what Immich's ExifTool reader resolves) is verified
+        as well, so any other location source that wins fails closed.
+        """
+        groups = [self.VIDEO_GPS_PRIMARY] + [
+            tag for tag in self.VIDEO_GPS_OPTIONAL if self._tag(existing, tag) not in (None, "")
+        ]
+        if coordinates[0] is None:
+            for tag in groups:
+                args.append(f"-{tag}=")
+                expected[tag] = None
+            expected["Composite:GPSLatitude"] = None
+            expected["Composite:GPSLongitude"] = None
+            return
+        latitude, longitude = float(coordinates[0]), float(coordinates[1])
+        if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
+            raise ValueError("GPS coordinates are out of range")
+        for tag in groups:
+            altitude = self._coordinate_altitude(self._tag(existing, tag))
+            parts = [self._format_degrees(latitude), self._format_degrees(longitude)]
+            if altitude is not None:
+                parts.append(self._format_degrees(altitude))
+            args.append(f"-{tag}={', '.join(parts)}")
+            expected[tag] = GpsCoordinates(latitude, longitude, altitude)
+        expected["Composite:GPSLatitude"] = latitude
+        expected["Composite:GPSLongitude"] = longitude
+
+    @staticmethod
+    def _video_capture_date(date: Optional[Dict[str, Any]]) -> str:
+        """Device capture date: Immich's wall clock plus offset, else the UTC instant."""
+        if not date:
+            raise ValueError("a set video date requires normalized date data")
+        if date.get("photo_offset"):
+            return f"{date['photo_local']}{date['photo_offset']}"
+        return f"{date['video_utc']}+00:00"
 
     @staticmethod
     def _sha256(path: str) -> str:
@@ -666,6 +764,17 @@ class ExifWriter:
     def _equivalent(actual: Any, expected: Any) -> bool:
         if expected is None:
             return actual is None or actual == ""
+        if isinstance(expected, GpsCoordinates):
+            try:
+                numbers = [float(part) for part in str(actual).split()]
+            except ValueError:
+                return False
+            want = [expected.latitude, expected.longitude]
+            if expected.altitude is not None:
+                want.append(expected.altitude)
+            return len(numbers) == len(want) and all(
+                abs(got - target) < 1e-6 for got, target in zip(numbers, want)
+            )
         if isinstance(expected, list):
             actual_list = actual if isinstance(actual, list) else ([] if actual is None else [actual])
             return sorted(str(item) for item in actual_list) == sorted(str(item) for item in expected)

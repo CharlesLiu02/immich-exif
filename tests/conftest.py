@@ -54,3 +54,19 @@ def mp4_file(tmp_path: Path) -> Path:
         check=True,
     )
     return path
+
+
+@pytest.fixture(params=["mp4", "mov"])
+def quicktime_file(request, tmp_path: Path) -> Path:
+    """Generated MP4 and MOV fixtures (both QuickTime-family containers)."""
+    path = tmp_path / f"fixture.{request.param}"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=16x16:d=1",
+            "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
+            "-shortest", "-c:v", "libx264", "-c:a", "aac", str(path), "-y",
+        ],
+        check=True,
+    )
+    return path

@@ -5,7 +5,13 @@ from pathlib import Path
 
 import pytest
 
-from src.exif_writer import ExifToolError, ExifWriter, PayloadDigest, UnsupportedFormatError
+from src.exif_writer import (
+    ExifToolError,
+    ExifWriter,
+    GpsCoordinates,
+    PayloadDigest,
+    UnsupportedFormatError,
+)
 from src.metadata import normalize_asset_datetime, normalize_immich_datetime
 
 
@@ -729,3 +735,164 @@ def test_unavailable_payload_verifier_fails_before_write_and_cleans_transaction(
         writer.write_metadata(str(jpeg_file), base_metadata(description="x"), base_metadata())
     assert jpeg_file.read_bytes() == before
     assert list((tmp_path / "backups").iterdir()) == []
+
+
+VIDEO_DATE = {
+    "video_utc": "2024:04:05 13:07:08",
+    "photo_local": "2024:04:05 06:07:08",
+    "photo_offset": "-07:00",
+    "photo_fraction": "",
+}
+
+
+def video_metadata(path, **overrides):
+    return base_metadata(original_path=path.name, **overrides)
+
+
+def test_video_location_writes_quicktime_gps_not_exif(quicktime_file, tmp_path):
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    before = writer._video_payload_digest(str(quicktime_file))
+    result = writer.write_metadata(
+        str(quicktime_file),
+        video_metadata(quicktime_file, latitude=-33.8567841234, longitude=151.2152971234),
+        video_metadata(quicktime_file),
+    )
+    assert result.status == "written"
+    assert result.changed_fields == ["location"]
+    tags = writer.read_metadata(str(quicktime_file))
+    assert writer._equivalent(
+        writer._tag(tags, "Keys:GPSCoordinates"),
+        GpsCoordinates(-33.8567841234, 151.2152971234),
+    )
+    assert abs(writer._tag(tags, "Composite:GPSLatitude") + 33.8567841234) < 1e-6
+    assert abs(writer._tag(tags, "Composite:GPSLongitude") - 151.2152971234) < 1e-6
+    assert writer._tag(tags, "UserData:GPSCoordinates") is None
+    assert writer._video_payload_digest(str(quicktime_file)) == before
+    assert list((tmp_path / "backups").iterdir()) == []
+
+
+def test_video_location_updates_camera_atoms_and_keeps_altitude(quicktime_file, tmp_path):
+    run_exiftool(
+        "-overwrite_original",
+        "-Keys:GPSCoordinates=34.1006, -118.1606, 188.144",
+        "-UserData:GPSCoordinates=48.85837, 2.294481",
+        quicktime_file,
+    )
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    previous = video_metadata(quicktime_file, latitude=34.1006, longitude=-118.1606)
+    result = writer.write_metadata(
+        str(quicktime_file),
+        video_metadata(quicktime_file, latitude=37.7749, longitude=-122.4194),
+        previous,
+    )
+    assert result.status == "written"
+    tags = writer.read_metadata(str(quicktime_file))
+    assert writer._equivalent(
+        writer._tag(tags, "Keys:GPSCoordinates"), GpsCoordinates(37.7749, -122.4194, 188.144)
+    )
+    assert writer._equivalent(
+        writer._tag(tags, "UserData:GPSCoordinates"), GpsCoordinates(37.7749, -122.4194)
+    )
+    assert abs(writer._tag(tags, "Composite:GPSLatitude") - 37.7749) < 1e-6
+
+
+def test_video_location_clear_removes_every_gps_atom(quicktime_file, tmp_path):
+    run_exiftool(
+        "-overwrite_original",
+        "-Keys:GPSCoordinates=34.1006, -118.1606",
+        "-UserData:GPSCoordinates=34.1006, -118.1606",
+        quicktime_file,
+    )
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    result = writer.write_metadata(
+        str(quicktime_file),
+        video_metadata(quicktime_file),
+        video_metadata(quicktime_file, latitude=34.1006, longitude=-118.1606),
+    )
+    assert result.status == "written"
+    tags = writer.read_metadata(str(quicktime_file))
+    for tag in ("Keys:GPSCoordinates", "UserData:GPSCoordinates", "Composite:GPSLatitude"):
+        assert writer._tag(tags, tag) is None
+
+
+def test_video_date_updates_existing_device_capture_tags(quicktime_file, tmp_path):
+    run_exiftool(
+        "-overwrite_original",
+        "-Keys:CreationDate=2020:01:01 00:00:00-08:00",
+        "-UserData:DateTimeOriginal=2020:01:01 00:00:00-08:00",
+        quicktime_file,
+    )
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    before = writer._video_payload_digest(str(quicktime_file))
+    result = writer.write_metadata(
+        str(quicktime_file),
+        video_metadata(quicktime_file, date_action="set", date_time=VIDEO_DATE),
+        video_metadata(quicktime_file),
+    )
+    assert result.status == "written"
+    tags = writer.read_metadata(str(quicktime_file))
+    assert writer._tag(tags, "Keys:CreationDate") == "2024:04:05 06:07:08-07:00"
+    assert writer._tag(tags, "UserData:DateTimeOriginal") == "2024:04:05 06:07:08-07:00"
+    assert writer._tag(tags, "QuickTime:CreateDate") == "2024:04:05 13:07:08+00:00"
+    assert writer._video_payload_digest(str(quicktime_file)) == before
+
+
+def test_video_date_without_device_capture_tags_adds_none(quicktime_file, tmp_path):
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    result = writer.write_metadata(
+        str(quicktime_file),
+        video_metadata(quicktime_file, date_action="set", date_time=VIDEO_DATE),
+        video_metadata(quicktime_file),
+    )
+    assert result.status == "written"
+    tags = writer.read_metadata(str(quicktime_file))
+    assert writer._tag(tags, "Keys:CreationDate") is None
+    assert writer._tag(tags, "UserData:DateTimeOriginal") is None
+
+
+def test_video_capture_date_without_offset_writes_verifiable_utc_instant(mp4_file, tmp_path):
+    run_exiftool("-overwrite_original", "-Keys:CreationDate=2020:01:01 00:00:00-08:00", mp4_file)
+    writer = ExifWriter("write", str(tmp_path / "backups"))
+    result = writer.write_metadata(
+        str(mp4_file),
+        video_metadata(
+            mp4_file, date_action="set", date_time={**VIDEO_DATE, "photo_offset": ""}
+        ),
+        video_metadata(mp4_file),
+    )
+    assert result.status == "written"
+    tags = writer.read_metadata(str(mp4_file))
+    assert writer._tag(tags, "Keys:CreationDate") == "2024:04:05 13:07:08+00:00"
+
+
+def test_video_plan_never_targets_exif_gps(mp4_file):
+    writer = ExifWriter("dry-run")
+    args, changed, expected = writer._build_plan(
+        video_metadata(mp4_file, latitude=1e-05, longitude=-0.0),
+        video_metadata(mp4_file),
+        True,
+        writer.read_metadata(str(mp4_file)),
+    )
+    assert changed == ["location"]
+    assert args == ["-Keys:GPSCoordinates=0.00001, 0"]
+    assert not any(tag.startswith("EXIF:") for tag in expected)
+
+
+def test_unparseable_existing_video_gps_fails_closed_before_any_write(mp4_file):
+    writer = ExifWriter("dry-run")
+    with pytest.raises(ValueError, match="unparseable existing GPSCoordinates"):
+        writer._build_plan(
+            video_metadata(mp4_file, latitude=1.0, longitude=2.0),
+            video_metadata(mp4_file),
+            True,
+            {"Keys:GPSCoordinates": "north-ish"},
+        )
+
+
+def test_gps_equivalence_requires_exact_component_count():
+    expected = GpsCoordinates(1.0, 2.0)
+    assert ExifWriter._equivalent("1.0 2.0", expected)
+    assert not ExifWriter._equivalent("1.0 2.0 0", expected)
+    assert not ExifWriter._equivalent("1.0", expected)
+    assert not ExifWriter._equivalent(None, expected)
+    assert ExifWriter._equivalent("1 2 3.5", GpsCoordinates(1.0, 2.0, 3.5))

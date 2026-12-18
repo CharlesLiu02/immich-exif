@@ -1,5 +1,18 @@
 # Test results
 
+## QuickTime GPS and device capture dates — 2026-12-18 UTC
+
+Change: video location is written to ISO 6709 `Keys:GPSCoordinates` (plus `UserData`/`ItemList:GPSCoordinates` when already present), preserving each atom's existing altitude, instead of `EXIF:GPS*`, which ExifTool cannot write into QuickTime containers (every video location edit previously failed verification and rolled back). Video date edits also update the device capture tags the file already carries (`Keys:CreationDate`, `UserData:DateTimeOriginal`) with Immich's wall clock and offset, because Immich and most readers prefer them over `QuickTime:CreateDate`. Verification additionally requires `Composite:GPSLatitude/GPSLongitude` to match, so any other location source that would win fails closed. Photo behavior is unchanged.
+
+```text
+$ pytest -q        # python:3.11-slim, ExifTool 13.25 + ffmpeg, IMMICH_EXIF_TEST_HEIC set
+133 passed          # 119 before; new tests run against generated MP4 and MOV
+$ ruff check src tests        # ruff 0.4.10
+All checks passed!
+```
+
+Write-mode run on copies of four library videos (Apple MOV with and without GPS/altitude, Apple-keys MP4, Android-style UserData MP4) in the production writer image: location then a Tokyo-time date edit written, audio/video stream hashes unchanged, no retained transaction artifacts. Immich 3.4.3's own exiftool-vendored reader (production options) resolved the new coordinates and `2024-04-05T21:07:08+09:00` on all four. No production file was written.
+
 ## Immich v2/v3 API compatibility — 2026-12-18 UTC
 
 Change: album membership is read with `POST /api/search/metadata` (`albumIds`, timeline+archive) and must equal each owned album's `assetCount`, because Immich v3 removed `assets` from album responses. Asset scans now send `visibility: timeline` (v3 changed the omitted default) and paginate with `nextPage` instead of treating per-page `total` as a page count.
